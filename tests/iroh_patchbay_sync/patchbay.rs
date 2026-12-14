@@ -14,7 +14,8 @@ pub type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 #[ctor::ctor(unsafe)]
 fn init_patchbay_userns() {
     // patchbay requires user namespace setup before Tokio starts worker threads.
-    unsafe { ::patchbay::init_userns_for_ctor() }
+    // An error here surfaces again when a test builds its lab.
+    let _ = ::patchbay::init_userns();
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Event)]
