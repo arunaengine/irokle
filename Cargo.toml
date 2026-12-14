@@ -55,7 +55,7 @@ irokle-derive = { path = "irokle-derive", version = "=0.1.0" }
 [dev-dependencies]
 ctor = "1.0.14"
 futures = "0.3.34"
-patchbay = "0.7.1"
+patchbay = "0.8.0"
 tempfile = "3.27.0"
 
 [[example]]
