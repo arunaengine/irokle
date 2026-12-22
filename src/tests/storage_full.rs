@@ -174,6 +174,50 @@ fn write_fault_recovers() {
     isolated("write_fault_recovers", fault_child);
 }
 
+/// A real write fault in the commit of several waiting admissions reaches each of them, and
+/// the reopened store holds the ops of all or of none.
+#[test]
+fn group_fault_recovers() {
+    use crate::tests::batches::database::{single_members, waiting_answers};
+
+    isolated("group_fault_recovers", |place| {
+        let db = place.database();
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+        // The database in memory has no sync to share.
+        if !storage.shares_syncs() {
+            return;
+        }
+        let mut members = single_members(&storage, 1..6);
+        let first = members.pop().unwrap().remove(0);
+        let limit = Arc::new(std::sync::Mutex::new(None));
+        let (armed, failing) = (Arc::clone(&limit), db.clone());
+        let answers = waiting_answers(&storage, first.clone(), &members, move |at| {
+            if at == crate::storage::Hook::AdmissionCommit {
+                *armed.lock().unwrap() = start_fault(&failing);
+            }
+        });
+        drop(limit.lock().unwrap().take());
+        for answer in answers {
+            let error = answer.unwrap().unwrap_err();
+            assert!(matches!(error, Error::Shared(_)), "{error}");
+            assert!(
+                matches!(error.cause(), Error::ReopenRequired(error) if error.kind() == ErrorKind::Io),
+                "{error}"
+            );
+        }
+        drop((storage, db));
+        let storage = place.store();
+        let held = |batch: &crate::storage::AdmittedBatch| {
+            let id = batch.entries[0].0.id;
+            storage.dep_resolvable(&id).unwrap()
+        };
+        assert!(held(&first), "the commit before the fault was lost");
+        let stored = members.concat().iter().filter(|batch| held(batch)).count();
+        assert!(stored == 0 || stored == members.len(), "{stored} stored");
+        println!("fault_recovered group stored={stored}");
+    });
+}
+
 /// The system error behind a database error, if the database passes it on.
 fn os_error(error: &commonstorage::Error) -> Option<i32> {
     let mut source = std::error::Error::source(error);
