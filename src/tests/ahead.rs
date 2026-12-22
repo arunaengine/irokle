@@ -215,7 +215,12 @@ fn stream_costs_sync() {
         .flat_map(|ops| [open(topic_of(ops)), data(topic_of(ops), &ops[1..])])
         .collect::<Vec<_>>();
     let alice = iroh::EndpointId::from_bytes(signer(ALICE).peer_id().as_bytes()).unwrap();
-    crate::tests::batches::database::each_sharing(|_, db, storage| {
+    each_database(|place| {
+        let db = place.database();
+        let storage = crate::storage::DatabaseStorage::from_database(db.clone()).unwrap();
+        if !storage.shares_syncs() {
+            return;
+        }
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let net = runtime.block_on(bob_over(storage.clone(), &known));
         let syncs = db.sync_count();
