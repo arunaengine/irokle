@@ -17,6 +17,8 @@ mod clocks;
 #[cfg(feature = "iroh")]
 mod combined;
 mod core;
+#[cfg(feature = "database")]
+mod durability;
 #[cfg(feature = "iroh")]
 mod exchange;
 #[cfg(feature = "iroh")]

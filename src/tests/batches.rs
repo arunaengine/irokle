@@ -392,7 +392,7 @@ pub(super) mod database {
     }
 
     /// Runs `test` on every database whose commits wait for a disk sync.
-    fn each_sharing(test: impl Fn(&Place, Database, DatabaseStorage)) {
+    pub(crate) fn each_sharing(test: impl Fn(&Place, Database, DatabaseStorage)) {
         each_database(|place| {
             let db = place.database();
             let storage = DatabaseStorage::from_database(db.clone()).unwrap();
