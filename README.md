@@ -9,7 +9,7 @@ Irokle is a signed Merkle-DAG operation log for invite-only topics. Application 
 - Invite-only membership: topic access follows the signed member set.
 - Bounded sync: peers exchange paged causal data within explicit limits.
 - Bounded fanout: replication targets are capped per topic.
-- Storage choices: memory is available by default, with the Fjall database behind the `fjall` feature.
+- Storage choices: memory is available by default, with Fjall behind the `fjall` feature and SQLite behind the `sqlite` feature.
 - Iroh integration: the `iroh` feature provides peer-to-peer transport and background resync.
 - Observability: applications can inspect peer state, attempts, failures, and pending work.
 
@@ -164,7 +164,7 @@ Each peer status reports its state, pending obligations, attempt counters, times
 
 ## Storage And Recovery
 
-`MemoryStorage` is available without feature flags. Enable `fjall` for durable storage. `DatabaseStorage` runs on any database of the `commonstorage` crate, and `IrokleBuilder::with_database_path` selects one by its `DatabaseKind`. Custom backends implement the `Storage` contract and must preserve the atomic read and write boundaries documented by each method.
+`MemoryStorage` is available without feature flags. Enable `fjall` or `sqlite` for durable storage; the build of `sqlite` needs a C compiler. `DatabaseStorage` runs on any database of the `commonstorage` crate, and `IrokleBuilder::with_database_path` selects one by its `DatabaseKind`. Custom backends implement the `Storage` contract and must preserve the atomic read and write boundaries documented by each method.
 
 Durable Iroh nodes must reopen the same database path and reuse the same Iroh secret key. The key defines the node's peer identity, so applications should store it through their normal secret-management system and back it up with the database. Never run two stores with one key: restoring an old backup next to a live store forks the writer's actor chain.
 
