@@ -8,18 +8,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
 #[path = "clock_scan.rs"]
 pub(crate) mod scan;
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
 #[path = "clock_store.rs"]
 pub(crate) mod store;
 
-/// The cached hash of a node's stored form. Only Fjall stores nodes, so other
+/// The cached hash of a node's stored form. Only the database stores nodes, so other
 /// builds keep nothing here.
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
 type NodeHash = std::sync::OnceLock<[u8; 32]>;
-#[cfg(not(feature = "fjall"))]
+#[cfg(not(feature = "database"))]
 type NodeHash = ();
 
 /// Actor positions in a persistent trie over actor-ID nibbles. Clones share nodes;
@@ -62,8 +62,8 @@ impl Iterator for ClockCursor {
 }
 
 #[cfg_attr(
-    not(feature = "fjall"),
-    expect(dead_code, reason = "only Fjall reads node hashes")
+    not(feature = "database"),
+    expect(dead_code, reason = "only the database reads node hashes")
 )]
 enum Node {
     Leaf {

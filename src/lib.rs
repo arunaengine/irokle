@@ -35,8 +35,8 @@ pub use op::{Op, OpBody, SignedOp};
 pub use oplog::{Admitted, EvictedOp, TopicEviction};
 #[doc(hidden)]
 pub use serde as __serde;
-#[cfg(feature = "fjall")]
-pub use storage::FjallStorage;
+#[cfg(feature = "database")]
+pub use storage::DatabaseStorage;
 pub use storage::{
     AttemptOutcome, CounterSnapshot, MemoryStorage, Storage, SyncPeerState, SyncPeerStatus,
 };

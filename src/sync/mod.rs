@@ -71,8 +71,8 @@ const MAX_PAGE_ACTORS: usize = 4096;
 /// Records one page names as missing, at most.
 pub const MAX_PAGE_MISSING: usize = 256;
 /// Raw and workspace bytes, with one authorization read, that every response charges for its
-/// snapshot, also when a caller opened it. Fjall's two record envelopes stop 1024 bytes short
-/// of the capture limit, which leaves room for this charge and the epoch record.
+/// snapshot, also when a caller opened it. The database's two record envelopes stop 1024 bytes
+/// short of the capture limit, which leaves room for this charge and the epoch record.
 const SNAPSHOT_OPEN_BYTES: usize = 512;
 
 /// A queued range position: generation, actor, sequence, id and range limit.

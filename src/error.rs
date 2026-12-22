@@ -123,15 +123,15 @@ pub enum Error {
     #[error("{0}")]
     Shared(#[source] std::sync::Arc<Error>),
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[error("storage pressure: {0}")]
     StoragePressure(String),
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[error("storage buffer requires {required} bytes, limit {limit}")]
     StorageBuffer { required: u64, limit: u64 },
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[error("storage pressure probe failed: {0}")]
     StorageProbe(#[source] std::io::Error),
 
@@ -158,14 +158,14 @@ pub enum Error {
     #[error("topic is sealed against reset")]
     TopicSealed,
 
-    #[cfg(feature = "fjall")]
-    #[error("fjall error: {0}")]
-    Fjall(#[from] fjall::Error),
+    #[cfg(feature = "database")]
+    #[error("database error: {0}")]
+    Database(#[from] commonstorage::Error),
 
     /// A failed commit can appear after recovery; verify its outcome after reopening.
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[error("storage requires reopen and transaction outcome verification: {0}")]
-    ReopenRequired(#[source] fjall::Error),
+    ReopenRequired(#[source] commonstorage::Error),
 }
 
 impl Error {

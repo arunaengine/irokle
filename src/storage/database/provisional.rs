@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Provisional bootstrap namespaces in Fjall, each in one slot of a fixed keyspace pool. The
+//! Provisional bootstrap namespaces, each in one slot of a fixed keyspace pool. The
 //! registry moves a namespace through staging (`bn`, `bs`), activating (the `ba` claim, hidden
 //! copies), published (one install transaction) and clearing (checked deletes, slot release).
 
 use std::collections::BTreeSet;
 
+use commonstorage::{Keyspace, Readable};
 use serde::{Deserialize, Serialize};
 
 use crate::{ActorClock, Error, OpId, PeerId, Result, TopicId};
 
-use crate::storage::fjall::store::{FjallStorage, Hook};
+use crate::storage::database::store::{DatabaseStorage, Hook};
 use crate::storage::{
     AdmissionEffects, PeerAck, ProvisionalTopic, StagingLimits, StagingQuota, TopicState,
     ack_covers, check_namespaces,
 };
 
 type Tx = crate::storage::pressure::Transaction;
-type Records = fjall::OptimisticTxKeyspace;
+type Records = Keyspace;
 
 /// Namespace record, `bn<source><topic>`. No other key begins with `b`.
 const NAMESPACE: &[u8] = b"bn";
@@ -89,10 +90,10 @@ fn copied_record(key: &[u8]) -> bool {
     )
 }
 
-impl FjallStorage {
-    fn tx_namespaces(tx: &impl fjall::Readable, records: &Records) -> Result<Vec<NamespaceRecord>> {
+impl DatabaseStorage {
+    fn tx_namespaces(tx: &impl Readable, records: &Records) -> Result<Vec<NamespaceRecord>> {
         let mut out = Vec::new();
-        for item in fjall::Readable::prefix(tx, records, NAMESPACE) {
+        for item in Readable::prefix(tx, records, NAMESPACE) {
             out.push(postcard::from_bytes(item.value()?.as_ref())?);
         }
         Ok(out)
@@ -100,9 +101,10 @@ impl FjallStorage {
 
     /// The keyspace of `slot`.
     pub(super) fn slot_records(&self, slot: u32) -> Result<Records> {
-        Ok(self
-            .db
-            .keyspace(&format!("bootstrap-{slot}"), super::store::records_options)?)
+        Ok(self.db.keyspace(
+            &format!("bootstrap-{slot}"),
+            super::store::records_options(),
+        )?)
     }
 
     fn current_record(&self, provisional: &ProvisionalTopic) -> Result<Option<NamespaceRecord>> {
@@ -112,14 +114,14 @@ impl FjallStorage {
     }
 
     /// The registry record of `fence`, while its session is registered.
-    fn fenced(tx: &impl fjall::Readable, fence: &Fence) -> Result<NamespaceRecord> {
+    fn fenced(tx: &impl Readable, fence: &Fence) -> Result<NamespaceRecord> {
         Self::tx_get::<NamespaceRecord>(tx, &fence.registry, fence.key.as_slice())?
             .filter(|record| record.provisional.session == fence.session)
             .ok_or(Error::StaleIncarnation)
     }
 
     /// Refuse a view's read once its session ended.
-    pub(super) fn check_fence(tx: &impl fjall::Readable, fence: &Fence) -> Result<()> {
+    pub(super) fn check_fence(tx: &impl Readable, fence: &Fence) -> Result<()> {
         Self::fenced(tx, fence).map(drop)
     }
 
@@ -162,7 +164,7 @@ impl FjallStorage {
             }
         }
         // Bytes of ended sessions stay charged until their slot is emptied.
-        for item in fjall::Readable::prefix(tx, &fence.registry, CLEARING) {
+        for item in Readable::prefix(tx, &fence.registry, CLEARING) {
             let charge: ClearingCharge = postcard::from_bytes(item.value()?.as_ref())?;
             others = others.saturating_add(charge.bytes);
             if charge.source == own.source {
@@ -176,7 +178,7 @@ impl FjallStorage {
     /// Each delete and the release check that the slot still clears that session.
     fn reclaim_slots(&self) -> Result<()> {
         let mut clearing = Vec::new();
-        for item in fjall::Readable::prefix(&self.db.read_tx(), &self.records, SLOT) {
+        for item in Readable::prefix(&self.db.snapshot(), &self.records, SLOT) {
             let (key, value) = item.into_inner()?;
             let record: SlotRecord = postcard::from_bytes(value.as_ref())?;
             if record.clearing {
@@ -188,7 +190,7 @@ impl FjallStorage {
                 .get(SLOT.len()..)
                 .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
                 .map(u32::from_be_bytes)
-                .ok_or_else(|| Error::Storage("corrupt fjall bootstrap slot key".into()))?;
+                .ok_or_else(|| Error::Storage("corrupt bootstrap slot key".into()))?;
             let store = self.slot_records(slot)?;
             let clears = |tx: &Tx| -> Result<bool> {
                 Ok(
@@ -199,14 +201,14 @@ impl FjallStorage {
             let mut chunk = CHUNK;
             let owned = loop {
                 self.hook(Hook::DeleteChunk)?;
-                let read = self.db.read_tx();
+                let read = self.db.snapshot();
                 self.hook(Hook::ClearingRead)?;
                 let removed = self.transaction(|tx| {
                     if !clears(tx)? {
                         return Ok(None);
                     }
                     let mut removed = 0;
-                    for item in fjall::Readable::iter(&read, &store).take(chunk) {
+                    for item in Readable::iter(&read, &store).take(chunk) {
                         tx.remove(&store, item.key()?)?;
                         removed += 1;
                     }
@@ -230,7 +232,7 @@ impl FjallStorage {
             }
             self.hook(Hook::ReleaseSlot)?;
             self.transaction(|tx| {
-                if clears(tx)? && fjall::Readable::iter(tx, &store).next().is_none() {
+                if clears(tx)? && Readable::iter(tx, &store).next().is_none() {
                     tx.remove(&self.records, key.clone())?;
                     tx.remove(&self.records, clearing_key(slot))?;
                 }
@@ -244,9 +246,9 @@ impl FjallStorage {
     /// and the charge a clearing slot carries.
     #[cfg(test)]
     pub(crate) fn slot_bytes(&self) -> Result<Vec<(bool, u64, Option<u64>)>> {
-        let tx = self.db.read_tx();
+        let tx = self.db.snapshot();
         let mut out = Vec::new();
-        for item in fjall::Readable::prefix(&tx, &self.records, SLOT) {
+        for item in Readable::prefix(&tx, &self.records, SLOT) {
             let (key, value) = item.into_inner()?;
             let record: SlotRecord = postcard::from_bytes(value.as_ref())?;
             let slot = u32::from_be_bytes(key[SLOT.len()..].try_into().unwrap());
@@ -260,7 +262,7 @@ impl FjallStorage {
     }
 
     pub(super) fn read_provisional_topics(&self) -> Result<Vec<ProvisionalTopic>> {
-        Ok(Self::tx_namespaces(&self.db.read_tx(), &self.records)?
+        Ok(Self::tx_namespaces(&self.db.snapshot(), &self.records)?
             .into_iter()
             .map(|record| record.provisional)
             .collect())
@@ -280,7 +282,7 @@ impl FjallStorage {
         }
         let limits = self.limits;
         self.transaction(|tx| {
-            if fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"ts", &topic_id))? {
+            if Readable::contains_key(tx, &self.records, Self::key_id(b"ts", &topic_id))? {
                 return Err(Error::AdmissionConflict);
             }
             let key = namespace_key(&source, &topic_id);
@@ -296,7 +298,7 @@ impl FjallStorage {
                 .count();
             check_namespaces(&limits, namespaces.len(), from_source)?;
             let mut used = BTreeSet::new();
-            for item in fjall::Readable::prefix(tx, &self.records, SLOT) {
+            for item in Readable::prefix(tx, &self.records, SLOT) {
                 let key = item.key()?;
                 if let Some(slot) = key
                     .get(SLOT.len()..)
@@ -386,7 +388,7 @@ impl FjallStorage {
 
     /// The topic state a namespace keyspace holds, with its heads.
     fn tx_namespace_state(
-        tx: &impl fjall::Readable,
+        tx: &impl Readable,
         records: &Records,
         topic_id: &TopicId,
     ) -> Result<Option<TopicState>> {
@@ -479,7 +481,7 @@ impl FjallStorage {
     pub(crate) fn interrupt_activation(&self, provisional: &ProvisionalTopic) {
         let record = self.current_record(provisional).unwrap().unwrap();
         let records = self.slot_records(record.slot).unwrap();
-        let state = Self::tx_namespace_state(&self.db.read_tx(), &records, &provisional.topic_id)
+        let state = Self::tx_namespace_state(&self.db.snapshot(), &records, &provisional.topic_id)
             .unwrap()
             .unwrap();
         let store = self.claim_activation(provisional, &state).unwrap();
@@ -488,7 +490,7 @@ impl FjallStorage {
 
     /// Refuse unless `session` holds the activation claim of an inactive topic.
     fn tx_claimed(tx: &Tx, records: &Records, topic_id: &TopicId, session: u64) -> Result<()> {
-        if fjall::Readable::contains_key(tx, records, Self::key_id(b"ts", topic_id))?
+        if Readable::contains_key(tx, records, Self::key_id(b"ts", topic_id))?
             || Self::tx_get::<u64>(tx, records, Self::key_id(ACTIVATING, topic_id))?
                 != Some(session)
         {
@@ -512,7 +514,7 @@ impl FjallStorage {
             let mut record = Self::tx_get::<NamespaceRecord>(tx, &self.records, key.as_slice())?
                 .filter(|record| record.provisional.session == provisional.session)
                 .ok_or(Error::StaleIncarnation)?;
-            if fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"ts", &topic_id))? {
+            if Readable::contains_key(tx, &self.records, Self::key_id(b"ts", &topic_id))? {
                 return Err(Error::AdmissionConflict);
             }
             let claimed = Self::tx_get::<u64>(tx, &self.records, claim.as_slice())?;
@@ -547,7 +549,7 @@ impl FjallStorage {
         loop {
             self.hook(Hook::CopyChunk)?;
             // The claim freezes this namespace; validation needs no write-conflict reads.
-            let read = self.db.read_tx();
+            let read = self.db.snapshot();
             self.hook(Hook::CopyRead)?;
             let copied = self.transaction_bulk(|tx| {
                 tx.activation();
@@ -557,12 +559,9 @@ impl FjallStorage {
                 let start = after
                     .clone()
                     .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-                for item in fjall::Readable::range::<Vec<u8>, _>(
-                    &read,
-                    store,
-                    (start, std::ops::Bound::Unbounded),
-                )
-                .take(chunk)
+                for item in
+                    Readable::range::<Vec<u8>, _>(&read, store, (start, std::ops::Bound::Unbounded))
+                        .take(chunk)
                 {
                     let (key, value) = item.into_inner()?;
                     seen += 1;

@@ -1,8 +1,10 @@
-//! Shared reservations before Fjall allocates transaction buffers or writes records.
+//! Shared reservations before the database allocates transaction buffers or writes records.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use commonstorage::{ByteView, Database, ErrorKind, Keyspace, Readable, Rows, WriteTransaction};
 
 use crate::{Error, Result};
 
@@ -35,13 +37,18 @@ impl Default for StoragePressure {
             recovery_free_bytes: 1024 * 1024,
             buffer_bytes: 512 * 1024 * 1024,
             recovery_buffer_bytes: 128 * 1024 * 1024,
-            probe: Arc::new(|path| fs4::available_space(path)),
+            // A database in memory has no path and fills no filesystem.
+            probe: Arc::new(|path| match path.as_os_str().is_empty() {
+                true => Ok(u64::MAX),
+                false => fs4::available_space(path),
+            }),
         }
     }
 }
 
 impl StoragePressure {
-    /// The caller supplies current available space for its filesystem allocation.
+    /// The caller supplies current available space for its filesystem allocation. The path is
+    /// the database folder, empty for a database in memory.
     pub fn with_probe(
         mut self,
         probe: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
@@ -78,20 +85,23 @@ pub(super) struct Pressure {
 }
 
 impl Pressure {
-    pub(super) fn shared(path: PathBuf) -> Result<Arc<Self>> {
-        type Registry = Mutex<BTreeMap<PathBuf, Weak<Pressure>>>;
+    pub(super) fn shared(database: &Database) -> Result<Arc<Self>> {
+        type Registry = Mutex<BTreeMap<u64, Weak<Pressure>>>;
         static REGISTRY: OnceLock<Registry> = OnceLock::new();
-        let path = path.canonicalize().map_err(Error::StorageProbe)?;
+        let path = match database.path() {
+            Some(path) => path.canonicalize().map_err(Error::StorageProbe)?,
+            None => PathBuf::new(),
+        };
         let mut registry = REGISTRY
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| Error::Storage("storage reservation registry poisoned".into()))?;
         registry.retain(|_, value| value.strong_count() > 0);
-        if let Some(shared) = registry.get(&path).and_then(Weak::upgrade) {
+        if let Some(shared) = registry.get(&database.id()).and_then(Weak::upgrade) {
             return Ok(shared);
         }
         let shared = Arc::new(Self {
-            path: path.clone(),
+            path,
             state: Mutex::new(State {
                 policy: StoragePressure::default(),
                 usage: StorageUsage::default(),
@@ -99,7 +109,7 @@ impl Pressure {
                 spent: 0,
             }),
         });
-        registry.insert(path, Arc::downgrade(&shared));
+        registry.insert(database.id(), Arc::downgrade(&shared));
         Ok(shared)
     }
 
@@ -134,6 +144,16 @@ impl Pressure {
             .requires_reopen = true;
     }
 
+    /// Names a failed commit or sync: an unknown outcome or a refusal needs a reopen, and the
+    /// store takes no write until then.
+    pub(super) fn failed_write(&self, error: commonstorage::Error) -> Error {
+        if error.is_unapplied() && error.kind() != ErrorKind::Refused {
+            return Error::Database(error);
+        }
+        self.uncertain();
+        Error::ReopenRequired(error)
+    }
+
     pub(super) fn begin(
         self: &Arc<Self>,
         recovery: bool,
@@ -145,7 +165,10 @@ impl Pressure {
                 .lock()
                 .map_err(|_| Error::Storage("storage reservations poisoned".into()))?;
             if state.usage.requires_reopen {
-                return Err(Error::ReopenRequired(fjall::Error::Poisoned));
+                return Err(Error::ReopenRequired(commonstorage::Error::new(
+                    ErrorKind::Refused,
+                    "an earlier commit or sync failed",
+                )));
             }
             (state.policy.clone(), state.spent)
         };
@@ -249,10 +272,6 @@ impl Reservation {
     pub(super) fn committed(&mut self) {
         self.committed = true;
     }
-
-    pub(super) fn uncertain(&self) {
-        self.owner.uncertain();
-    }
 }
 
 impl Drop for Reservation {
@@ -276,13 +295,13 @@ impl Drop for Reservation {
 }
 
 pub(super) struct Transaction {
-    inner: fjall::OptimisticWriteTx,
+    inner: WriteTransaction,
     reservation: Reservation,
     domain: Option<StorageDomain>,
 }
 
 impl Transaction {
-    pub(super) fn new(inner: fjall::OptimisticWriteTx, reservation: Reservation) -> Self {
+    pub(super) fn new(inner: WriteTransaction, reservation: Reservation) -> Self {
         Self {
             inner,
             reservation,
@@ -312,7 +331,7 @@ impl Transaction {
 
     pub(super) fn put<T: serde::Serialize>(
         &mut self,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
         value: &T,
     ) -> Result<()> {
@@ -326,81 +345,69 @@ impl Transaction {
 
     pub(super) fn insert(
         &mut self,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
-        value: impl AsRef<[u8]> + Into<fjall::Slice>,
+        value: impl AsRef<[u8]> + Into<ByteView>,
     ) -> Result<()> {
         self.charge(key.as_ref(), value.as_ref().len())?;
         self.inner.insert(records, key.as_ref(), value.into());
         Ok(())
     }
 
-    pub(super) fn remove(
-        &mut self,
-        records: &fjall::OptimisticTxKeyspace,
-        key: impl AsRef<[u8]>,
-    ) -> Result<()> {
+    pub(super) fn remove(&mut self, records: &Keyspace, key: impl AsRef<[u8]>) -> Result<()> {
         self.charge(key.as_ref(), 0)?;
         self.inner.remove(records, key.as_ref());
         Ok(())
     }
 
-    pub(super) fn commit(mut self) -> Result<std::result::Result<(), fjall::Conflict>> {
+    /// True once committed, false after a conflict.
+    pub(super) fn commit(mut self) -> Result<bool> {
         match self.inner.commit() {
-            Ok(result) => {
-                if result.is_ok() {
-                    self.reservation.committed();
-                }
-                Ok(result)
+            Ok(()) => {
+                self.reservation.committed();
+                Ok(true)
             }
-            Err(error) => {
-                self.reservation.uncertain();
-                Err(Error::ReopenRequired(error))
-            }
+            Err(error) if error.is_conflict() => Ok(false),
+            Err(error) => Err(self.reservation.owner.failed_write(error)),
         }
     }
 }
 
-impl fjall::Readable for Transaction {
+impl Readable for Transaction {
     fn get<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<Option<fjall::Slice>> {
+    ) -> commonstorage::Result<Option<ByteView>> {
         self.inner.get(space, key)
+    }
+    fn get_many<K: AsRef<[u8]>>(
+        &self,
+        space: impl AsRef<Keyspace>,
+        keys: &[K],
+    ) -> commonstorage::Result<Vec<Option<ByteView>>> {
+        self.inner.get_many(space, keys)
     }
     fn contains_key<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<bool> {
+    ) -> commonstorage::Result<bool> {
         self.inner.contains_key(space, key)
-    }
-    fn first_key_value(&self, space: impl AsRef<fjall::Keyspace>) -> Option<fjall::Guard> {
-        self.inner.first_key_value(space)
-    }
-    fn last_key_value(&self, space: impl AsRef<fjall::Keyspace>) -> Option<fjall::Guard> {
-        self.inner.last_key_value(space)
     }
     fn size_of<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<Option<u32>> {
+    ) -> commonstorage::Result<Option<u32>> {
         self.inner.size_of(space, key)
-    }
-    fn iter(&self, space: impl AsRef<fjall::Keyspace>) -> fjall::Iter {
-        self.inner.iter(space)
     }
     fn range<K: AsRef<[u8]>, R: std::ops::RangeBounds<K>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         range: R,
-    ) -> fjall::Iter {
+    ) -> Rows {
         self.inner.range(space, range)
-    }
-    fn prefix<K: AsRef<[u8]>>(&self, space: impl AsRef<fjall::Keyspace>, prefix: K) -> fjall::Iter {
-        self.inner.prefix(space, prefix)
     }
 }
 

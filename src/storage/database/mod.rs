@@ -4,7 +4,7 @@ mod pending;
 mod provisional;
 mod store;
 
-pub use store::FjallStorage;
+pub use store::DatabaseStorage;
 
 #[cfg(test)]
 pub(crate) use store::Hook;

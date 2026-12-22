@@ -151,7 +151,7 @@ impl StorageCounters {
             .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     pub(crate) fn count_attempt(&self) {
         self.transaction_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

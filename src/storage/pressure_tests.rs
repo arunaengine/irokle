@@ -1,3 +1,5 @@
+use commonstorage::KeyspaceOptions;
+
 use crate::storage::pressure::*;
 
 #[test]
@@ -12,19 +14,14 @@ fn refusal_precedes_encoding() {
             serializer.serialize_bytes(&[0; 1024])
         }
     }
-    let directory = tempfile::tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(directory.path())
-        .open()
-        .unwrap();
-    let records = db
-        .keyspace("probe", fjall::KeyspaceCreateOptions::default)
-        .unwrap();
-    let pressure = Pressure::shared(records.path()).unwrap();
+    let db = Database::memory();
+    let records = db.keyspace("probe", KeyspaceOptions::default()).unwrap();
+    let pressure = Pressure::shared(&db).unwrap();
     let mut policy = StoragePressure::default().with_probe(|_| Ok(1024 * 1024 * 1024));
     policy.buffer_bytes = 64 * 1024;
     pressure.configure(policy).unwrap();
     let reservation = pressure.begin(false, || Ok((0, 0))).unwrap();
-    let mut tx = Transaction::new(db.write_tx().unwrap(), reservation);
+    let mut tx = Transaction::new(db.transaction().unwrap(), reservation);
     let value = Value(std::sync::atomic::AtomicUsize::new(0));
     assert!(matches!(
         tx.put(&records, b"large", &value),
@@ -33,7 +30,7 @@ fn refusal_precedes_encoding() {
     assert_eq!(value.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     drop(tx);
     assert!(
-        fjall::Readable::get(&db.read_tx(), &records, b"large")
+        Readable::get(&db.snapshot(), &records, b"large")
             .unwrap()
             .is_none()
     );
@@ -42,8 +39,7 @@ fn refusal_precedes_encoding() {
 
 #[test]
 fn reservations_balance() {
-    let directory = tempfile::tempdir().unwrap();
-    let pressure = Pressure::shared(directory.path().to_path_buf()).unwrap();
+    let pressure = Pressure::shared(&Database::memory()).unwrap();
     pressure
         .configure(StoragePressure::default().with_probe(|_| Ok(1024 * 1024 * 1024)))
         .unwrap();

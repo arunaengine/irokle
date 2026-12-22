@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Storage trait plus in-memory and Fjall-backed persistence implementations.
+//! Storage trait plus in-memory and database-backed persistence implementations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -447,17 +447,17 @@ pub(super) use record::{
 mod memory;
 pub use memory::{MemoryDomain, MemoryLimits, MemoryStorage, MemoryUsage};
 
-#[cfg(feature = "fjall")]
-mod fjall;
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
+mod database;
+#[cfg(feature = "database")]
 mod pressure;
-#[cfg(feature = "fjall")]
-pub use fjall::FjallStorage;
-#[cfg(all(test, feature = "fjall"))]
-pub(crate) use fjall::Hook;
-#[cfg(all(test, feature = "fjall"))]
-pub(crate) use fjall::write_legacy_metas;
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
+pub use database::DatabaseStorage;
+#[cfg(all(test, feature = "database"))]
+pub(crate) use database::Hook;
+#[cfg(all(test, feature = "database"))]
+pub(crate) use database::write_legacy_metas;
+#[cfg(feature = "database")]
 pub use pressure::{StorageDomain, StoragePressure, StorageUsage};
 
 pub(crate) fn topic_fingerprint_for(

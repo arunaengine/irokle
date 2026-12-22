@@ -1082,7 +1082,7 @@ impl<S: Storage> SharedNet<S> {
                     runtime.resync_max_backoff,
                 );
             }
-            #[cfg(feature = "fjall")]
+            #[cfg(feature = "database")]
             ExchangeState::Reconcile => {
                 self.resync_scheduler.complete_failed(
                     claim.settle(),
@@ -3893,7 +3893,7 @@ enum ExchangeState {
     /// Invalid data or input without a typed cause.
     Rejected,
     /// The store must be reopened and its commit outcome verified.
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     Reconcile,
 }
 
@@ -3921,17 +3921,17 @@ fn exchange_state(result: std::result::Result<(), &io::Error>, advanced: bool) -
                 | crate::Error::MemoryPressure { .. }
                 | crate::Error::StagingCapacity(_)
                 | crate::Error::EvictionJournalFull => return ExchangeState::Blocked,
-                #[cfg(feature = "fjall")]
+                #[cfg(feature = "database")]
                 crate::Error::StoragePressure(_) | crate::Error::StorageBuffer { .. } => {
                     return ExchangeState::Blocked;
                 }
-                #[cfg(feature = "fjall")]
+                #[cfg(feature = "database")]
                 crate::Error::ReopenRequired(_) => return ExchangeState::Reconcile,
                 crate::Error::Storage(_) | crate::Error::AdmissionConflict => {
                     return ExchangeState::Retryable;
                 }
-                #[cfg(feature = "fjall")]
-                crate::Error::Fjall(_) | crate::Error::StorageProbe(_) => {
+                #[cfg(feature = "database")]
+                crate::Error::Database(_) | crate::Error::StorageProbe(_) => {
                     return ExchangeState::Retryable;
                 }
                 _ => {}
@@ -3966,7 +3966,7 @@ fn attempt_outcome(
         Ok(()) => crate::AttemptOutcome::Complete,
         Err(error) => match exchange_state(Err(error), advanced) {
             ExchangeState::Blocked => crate::AttemptOutcome::Blocked(error.to_string()),
-            #[cfg(feature = "fjall")]
+            #[cfg(feature = "database")]
             ExchangeState::Reconcile => crate::AttemptOutcome::ReopenRequired(error.to_string()),
             _ => crate::AttemptOutcome::Failed(error.to_string()),
         },
@@ -4024,6 +4024,8 @@ mod budget_tests;
 mod tests {
     use crate::TopicId;
     use crate::net::iroh::*;
+    #[cfg(feature = "database")]
+    use crate::tests::support::refusal;
 
     #[test]
     fn typed_decisions() {
@@ -4112,7 +4114,7 @@ mod tests {
             (typed(crate::Error::Shared(Arc::new(storage()))), retryable),
             (typed(crate::Error::Shared(Arc::new(capacity()))), never),
         ];
-        #[cfg(feature = "fjall")]
+        #[cfg(feature = "database")]
         let rows = rows.into_iter().chain([
             (typed(crate::Error::StoragePressure("disk".into())), never),
             (
@@ -4122,14 +4124,8 @@ mod tests {
                 }),
                 never,
             ),
-            (
-                typed(crate::Error::ReopenRequired(fjall::Error::Poisoned)),
-                never,
-            ),
-            (
-                typed(crate::Error::Fjall(fjall::Error::Poisoned)),
-                retryable,
-            ),
+            (typed(crate::Error::ReopenRequired(refusal())), never),
+            (typed(crate::Error::Database(refusal())), retryable),
             (
                 typed(crate::Error::StorageProbe(io::Error::other("probe"))),
                 retryable,
@@ -4215,9 +4211,9 @@ mod tests {
                 ExchangeState::Retryable,
             ),
         ];
-        #[cfg(feature = "fjall")]
+        #[cfg(feature = "database")]
         let failures = failures.into_iter().chain([(
-            crate::Error::ReopenRequired(fjall::Error::Poisoned),
+            crate::Error::ReopenRequired(refusal()),
             ExchangeState::Reconcile,
         )]);
         for (index, (error, expected)) in failures.into_iter().enumerate() {
@@ -4247,11 +4243,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[test]
     fn reconciliation_survives_copy() {
         let error = invalid_data(crate::Error::Shared(Arc::new(
-            crate::Error::ReopenRequired(fjall::Error::Poisoned),
+            crate::Error::ReopenRequired(refusal()),
         )));
         let copied = clone_error(&error);
         drop(error);

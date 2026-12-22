@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Buffered ops in Fjall: small records, payloads, indexes and quotas.
+//! Buffered ops in the database: small records, payloads, indexes and quotas.
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
+use commonstorage::{Keyspace, Readable};
+
 use crate::{Error, Op, OpId, PeerId, Result, TopicId};
 
-use crate::storage::fjall::store::FjallStorage;
+use crate::storage::database::store::DatabaseStorage;
 use crate::storage::{
     MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS, MAX_PENDING_WAITERS_PER_DEP as MAX_WAITERS,
     MAX_REJECTED_PER_TOPIC as MAX_REJECTED, OpMeta, PendingRecord, PendingUsage,
@@ -14,7 +16,7 @@ use crate::storage::{
 };
 
 type Tx = crate::storage::pressure::Transaction;
-type Records = fjall::OptimisticTxKeyspace;
+type Records = Keyspace;
 
 /// Payload of a buffered op, `pp<op>`.
 const PAYLOAD: &[u8] = b"pp";
@@ -49,12 +51,12 @@ fn id_at(key: &[u8], offset: usize) -> Result<OpId> {
     key.get(offset..offset + OpId::LEN)
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         .map(OpId::from_bytes)
-        .ok_or_else(|| Error::Storage("corrupt fjall pending key".into()))
+        .ok_or_else(|| Error::Storage("corrupt pending key".into()))
 }
 
-impl FjallStorage {
+impl DatabaseStorage {
     pub(super) fn tx_pending_record(
-        tx: &impl fjall::Readable,
+        tx: &impl Readable,
         records: &Records,
         op_id: &OpId,
     ) -> Result<Option<PendingRecord>> {
@@ -62,11 +64,11 @@ impl FjallStorage {
     }
 
     /// Serialized bytes of every buffered op.
-    pub(super) fn tx_pending_bytes(tx: &impl fjall::Readable, records: &Records) -> Result<u64> {
+    pub(super) fn tx_pending_bytes(tx: &impl Readable, records: &Records) -> Result<u64> {
         Ok(Self::tx_usage(tx, records, TOTAL_USAGE)?.bytes)
     }
 
-    fn tx_usage(tx: &impl fjall::Readable, records: &Records, key: &[u8]) -> Result<PendingUsage> {
+    fn tx_usage(tx: &impl Readable, records: &Records, key: &[u8]) -> Result<PendingUsage> {
         Ok(Self::tx_get(tx, records, key)?.unwrap_or_default())
     }
 
@@ -84,11 +86,9 @@ impl FjallStorage {
         }
     }
 
-    fn tx_resolvable(tx: &impl fjall::Readable, records: &Records, id: &OpId) -> Result<bool> {
-        Ok(
-            fjall::Readable::contains_key(tx, records, Self::key_id(b"o", id))?
-                && fjall::Readable::contains_key(tx, records, Self::key_id(b"m", id))?,
-        )
+    fn tx_resolvable(tx: &impl Readable, records: &Records, id: &OpId) -> Result<bool> {
+        Ok(Readable::contains_key(tx, records, Self::key_id(b"o", id))?
+            && Readable::contains_key(tx, records, Self::key_id(b"m", id))?)
     }
 
     fn tx_waiter_count(tx: &mut Tx, records: &Records, dep: &OpId, delta: i64) -> Result<u64> {
@@ -126,7 +126,7 @@ impl FjallStorage {
             }
         }
         for id in std::iter::once(&op.id).chain(missing_deps) {
-            if fjall::Readable::contains_key(
+            if Readable::contains_key(
                 tx,
                 records,
                 key(&[REJECTED, topic_id.as_ref(), id.as_ref()]),
@@ -215,7 +215,7 @@ impl FjallStorage {
         topic_id: &TopicId,
     ) -> Result<()> {
         let mut ids = Vec::new();
-        for item in fjall::Readable::prefix(tx, store, key(&[BY_TOPIC, topic_id.as_ref()])) {
+        for item in Readable::prefix(tx, store, key(&[BY_TOPIC, topic_id.as_ref()])) {
             ids.push(id_at(item.key()?.as_ref(), BY_TOPIC.len() + TopicId::LEN)?);
         }
         for op_id in ids {
@@ -245,13 +245,13 @@ impl FjallStorage {
     pub(super) fn expire_pending_ops(&self, now_ms: u64, max_idle_ms: u64) -> Result<usize> {
         let expired = self.transaction(|tx| {
             let mut since = std::collections::BTreeMap::new();
-            for item in fjall::Readable::prefix(tx, &self.records, SINCE) {
+            for item in Readable::prefix(tx, &self.records, SINCE) {
                 let (item_key, value) = item.into_inner()?;
                 let id = id_at(item_key.as_ref(), SINCE.len())?;
                 since.insert(id, postcard::from_bytes::<u64>(value.as_ref())?);
             }
             let mut buffered = BTreeSet::new();
-            for item in fjall::Readable::prefix(tx, &self.records, RECORD) {
+            for item in Readable::prefix(tx, &self.records, RECORD) {
                 buffered.insert(id_at(item.key()?.as_ref(), RECORD.len())?);
             }
             for id in since.keys().filter(|id| !buffered.contains(*id)) {
@@ -319,7 +319,7 @@ impl FjallStorage {
     pub(super) fn tx_settle_waiters(tx: &mut Tx, records: &Records, admitted: &OpId) -> Result<()> {
         let prefix = key(&[WAITER, admitted.as_ref()]);
         let mut waiters = Vec::new();
-        for item in fjall::Readable::prefix(tx, records, prefix) {
+        for item in Readable::prefix(tx, records, prefix) {
             let item_key = item.key()?;
             waiters.push((
                 item_key.to_vec(),
@@ -349,7 +349,7 @@ impl FjallStorage {
         let mut frontier = vec![*dep_id];
         let mut seen = BTreeSet::new();
         while let Some(dep) = frontier.pop() {
-            for item in fjall::Readable::prefix(tx, records, key(&[WAITER, dep.as_ref()])) {
+            for item in Readable::prefix(tx, records, key(&[WAITER, dep.as_ref()])) {
                 let waiter = id_at(item.key()?.as_ref(), WAITER.len() + OpId::LEN)?;
                 if seen.insert(waiter) {
                     frontier.push(waiter);
@@ -383,7 +383,7 @@ impl FjallStorage {
         for id in &subtree {
             Self::tx_remove_pending(tx, records, id)?;
             let marker = key(&[REJECTED, topic_id.as_ref(), id.as_ref()]);
-            if fjall::Readable::contains_key(tx, records, marker.as_slice())? {
+            if Readable::contains_key(tx, records, marker.as_slice())? {
                 continue;
             }
             Self::tx_put(tx, records, marker, &next)?;
@@ -433,7 +433,7 @@ impl FjallStorage {
     ) -> Result<usize> {
         let mut ids = Vec::new();
         let by_topic = key(&[BY_TOPIC, topic_id.as_ref()]);
-        for item in fjall::Readable::prefix(tx, records, by_topic).take(count) {
+        for item in Readable::prefix(tx, records, by_topic).take(count) {
             ids.push(id_at(item.key()?.as_ref(), BY_TOPIC.len() + TopicId::LEN)?);
         }
         for op_id in &ids {
@@ -464,12 +464,12 @@ impl FjallStorage {
     /// Dependencies buffered ops of `topic_id` still wait for, read from the
     /// small records alone.
     pub(super) fn read_pending_missing(
-        tx: &impl fjall::Readable,
+        tx: &impl Readable,
         records: &Records,
         topic_id: &TopicId,
     ) -> Result<BTreeSet<OpId>> {
         let mut out = BTreeSet::new();
-        for item in fjall::Readable::prefix(tx, records, key(&[BY_TOPIC, topic_id.as_ref()])) {
+        for item in Readable::prefix(tx, records, key(&[BY_TOPIC, topic_id.as_ref()])) {
             let op_id = id_at(item.key()?.as_ref(), BY_TOPIC.len() + TopicId::LEN)?;
             if let Some(record) = Self::tx_pending_record(tx, records, &op_id)? {
                 out.extend(record.missing);
@@ -479,7 +479,7 @@ impl FjallStorage {
     }
 
     fn read_pending_entry(
-        tx: &impl fjall::Readable,
+        tx: &impl Readable,
         records: &Records,
         op_id: &OpId,
     ) -> Result<Option<(PeerId, Op)>> {
@@ -493,9 +493,7 @@ impl FjallStorage {
     pub(super) fn read_pending_waiters(&self, dep_id: &OpId) -> Result<Vec<(PeerId, Op)>> {
         let read_tx = self.snapshot()?;
         let mut out = Vec::new();
-        for item in
-            fjall::Readable::prefix(&read_tx, &self.records, key(&[WAITER, dep_id.as_ref()]))
-        {
+        for item in Readable::prefix(&read_tx, &self.records, key(&[WAITER, dep_id.as_ref()])) {
             let op_id = id_at(item.key()?.as_ref(), WAITER.len() + OpId::LEN)?;
             out.extend(Self::read_pending_entry(&read_tx, &self.records, &op_id)?);
         }
@@ -514,7 +512,7 @@ impl FjallStorage {
             None => Bound::Included(READY.to_vec()),
         };
         let mut out = Vec::new();
-        for item in fjall::Readable::range(
+        for item in Readable::range(
             &read_tx,
             &self.records,
             (start, Bound::Excluded(READY_END.to_vec())),
@@ -579,7 +577,7 @@ impl FjallStorage {
     /// Stored pool usage in total and for `source_peer`, for tests.
     #[cfg(test)]
     pub(crate) fn pending_usage(&self, source_peer: &PeerId) -> (u64, u64, u64, u64) {
-        let read_tx = self.snapshot().expect("fjall snapshot");
+        let read_tx = self.snapshot().expect("read snapshot");
         let total = Self::tx_usage(&read_tx, &self.records, TOTAL_USAGE).unwrap();
         let source = Self::tx_usage(
             &read_tx,
