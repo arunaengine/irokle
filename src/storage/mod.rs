@@ -174,6 +174,23 @@ pub trait Storage: Clone + Send + Sync + 'static {
     /// metadata, and clearing sync state of members the batch removes. A lost optimistic
     /// commit returns [`crate::Error::AdmissionConflict`]; the caller owns the retry budget.
     fn put_admitted_batch(&self, batch: AdmittedBatch) -> Result<()>;
+    /// Admit every batch as [`Storage::put_admitted_batch`] would, in one transaction or none.
+    /// Each batch is of another topic. A store without such a transaction takes one batch and
+    /// refuses more before it writes anything.
+    fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        let mut batches = batches.into_iter();
+        match (batches.next(), batches.next()) {
+            (None, _) => Ok(()),
+            (Some(batch), None) => self.put_admitted_batch(batch),
+            _ => Err(crate::Error::Storage(
+                "backend lacks joint topic admission".into(),
+            )),
+        }
+    }
+    /// Whether each commit waits for a disk sync, so admitting topics together saves time.
+    fn shares_syncs(&self) -> bool {
+        false
+    }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>>;
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>>;
     /// Compact position fields from one read context.

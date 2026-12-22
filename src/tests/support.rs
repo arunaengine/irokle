@@ -327,6 +327,10 @@ pub(crate) struct StaleReadStorage<S = MemoryStorage> {
     pub(crate) conflicts: Arc<std::sync::atomic::AtomicUsize>,
     /// Ops buffered as pending so far.
     pub(crate) pending_puts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Batches of each admission write that reached the store.
+    pub(crate) admissions: Arc<std::sync::Mutex<Vec<usize>>>,
+    /// Whether the store claims that its commits wait for a disk sync.
+    pub(crate) syncs: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) sync_counts: Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>,
 }
 
@@ -350,6 +354,8 @@ impl<S: Storage> StaleReadStorage<S> {
             failed_activations: Arc::default(),
             conflicts: Arc::default(),
             pending_puts: Arc::default(),
+            admissions: Arc::default(),
+            syncs: Arc::default(),
             sync_counts: Arc::default(),
         }
     }
@@ -371,6 +377,37 @@ impl<S: Storage> StaleReadStorage<S> {
     pub(crate) fn conflict_writes(&self, count: usize) {
         self.conflicts
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The batches of each admission write since the last call.
+    pub(crate) fn take_admissions(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.admissions.lock().unwrap())
+    }
+
+    /// The gates and injected faults an admission write of `batch` meets.
+    fn admission_faults(&self, batch: &crate::storage::AdmittedBatch) -> Result<(), Error> {
+        self.gate_read(GatePoint::Admit(batch.topic_id));
+        if self.failed_writes.lock().unwrap().contains(&batch.topic_id) {
+            return Err(Error::Storage("injected admission write failure".into()));
+        }
+        let failed_ops = self.failed_ops.lock().unwrap();
+        if batch
+            .entries
+            .iter()
+            .any(|(op, _)| failed_ops.contains(&op.id))
+        {
+            return Err(Error::Storage("injected op write failure".into()));
+        }
+        drop(failed_ops);
+        let lost = self.conflicts.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        if lost.is_ok() {
+            return Err(Error::AdmissionConflict);
+        }
+        Ok(())
     }
 
     /// Drop a gate no reader took, so the test's own reads pass freely.
@@ -561,28 +598,22 @@ impl<S: Storage> Storage for StaleReadStorage<S> {
         })
     }
     fn put_admitted_batch(&self, batch: crate::storage::AdmittedBatch) -> Result<(), Error> {
-        self.gate_read(GatePoint::Admit(batch.topic_id));
-        if self.failed_writes.lock().unwrap().contains(&batch.topic_id) {
-            return Err(Error::Storage("injected admission write failure".into()));
-        }
-        let failed_ops = self.failed_ops.lock().unwrap();
-        if batch
-            .entries
-            .iter()
-            .any(|(op, _)| failed_ops.contains(&op.id))
-        {
-            return Err(Error::Storage("injected op write failure".into()));
-        }
-        drop(failed_ops);
-        let lost = self.conflicts.try_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |left| left.checked_sub(1),
-        );
-        if lost.is_ok() {
-            return Err(Error::AdmissionConflict);
-        }
+        self.admission_faults(&batch)?;
+        self.admissions.lock().unwrap().push(1);
         self.inner.put_admitted_batch(batch)
+    }
+    fn put_admitted_batches(
+        &self,
+        batches: Vec<crate::storage::AdmittedBatch>,
+    ) -> Result<(), Error> {
+        for batch in &batches {
+            self.admission_faults(batch)?;
+        }
+        self.admissions.lock().unwrap().push(batches.len());
+        self.inner.put_admitted_batches(batches)
+    }
+    fn shares_syncs(&self) -> bool {
+        self.syncs.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>, Error> {
         if let Some(hidden) = self.op_hook(id) {

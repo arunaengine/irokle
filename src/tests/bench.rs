@@ -108,8 +108,12 @@ impl<S: Storage + PayloadReads> Storage for Counting<S> {
         add(&self.reads.walks, ids.len());
         Ok(ids)
     }
+    fn shares_syncs(&self) -> bool {
+        self.inner.shares_syncs()
+    }
     forward! {
         put_admitted_batch(batch: AdmittedBatch) -> ();
+        put_admitted_batches(batches: Vec<AdmittedBatch>) -> ();
         dep_resolvable(id: &OpId) -> bool;
         heads(topic: &TopicId) -> BTreeSet<OpId>;
         actor_tip(topic: &TopicId, actor: &ActorId) -> Option<(u64, OpId)>;
