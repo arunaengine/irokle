@@ -36,7 +36,7 @@
       "path": "examples/iroh",
       "members": [
         "chat.rs",
-        "fjall_recovery.rs",
+        "recovery.rs",
         "runtime_config.rs",
         "topic_intro.rs"
       ],
@@ -44,13 +44,13 @@
       "source": "STYLE.md section 1 and assignment section 6"
     },
     {
-      "path": "src/storage/fjall",
+      "path": "src/storage/database",
       "members": [
         "pending.rs",
         "provisional.rs",
         "store.rs"
       ],
-      "reason": "The three backend implementation files form the grouped Fjall domain.",
+      "reason": "The three backend implementation files form the grouped database domain.",
       "source": "STYLE.md section 1 and assignment section 6"
     },
     {
@@ -112,6 +112,15 @@
       "source": "tests/fixtures/README.md"
     },
     {
+      "prefix": "tests/fixtures/fjall-schema2-96ac409",
+      "rules": [
+        "content",
+        "layout"
+      ],
+      "reason": "Frozen historical schema fixture paths and bytes are compatibility inputs.",
+      "source": "tests/fixtures/README.md"
+    },
+    {
       "prefix": "tests/fixtures/contracts",
       "rules": [
         "content",
@@ -153,22 +162,6 @@
       "kind": "function",
       "reason": "Retain the public builder method used to select an Iroh identity.",
       "source": "IrokleBuilder public Iroh secret-key API"
-    },
-    {
-      "path": "src/node/builder.rs",
-      "rule": "name_terms",
-      "name": "with_fjall_path_and_persist_mode",
-      "kind": "function",
-      "reason": "Retain the public builder method that selects Fjall path and durability behavior.",
-      "source": "IrokleBuilder public Fjall persist-mode API"
-    },
-    {
-      "path": "src/node/builder.rs",
-      "rule": "name_terms",
-      "name": "with_fjall_database_and_persist_mode",
-      "kind": "function",
-      "reason": "Retain the public builder method that wraps an existing Fjall database with its persist mode.",
-      "source": "IrokleBuilder public Fjall database and persist-mode API"
     },
     {
       "path": "src/node/mod.rs",
@@ -315,23 +308,7 @@
       "source": "Public API at reviewed baseline 6be58d6"
     },
     {
-      "path": "src/storage/fjall/store.rs",
-      "rule": "name_terms",
-      "name": "open_with_persist_mode",
-      "kind": "function",
-      "reason": "Preserve the existing public constructor or admission method for source compatibility.",
-      "source": "Public API at reviewed baseline 6be58d6"
-    },
-    {
-      "path": "src/storage/fjall/store.rs",
-      "rule": "name_terms",
-      "name": "from_database_with_persist_mode",
-      "kind": "function",
-      "reason": "Preserve the existing public constructor or admission method for source compatibility.",
-      "source": "Public API at reviewed baseline 6be58d6"
-    },
-    {
-      "path": "src/storage/fjall/store.rs",
+      "path": "src/storage/database/store.rs",
       "rule": "name_terms",
       "name": "reset_topic_and_admit",
       "kind": "function",
@@ -339,7 +316,7 @@
       "source": "Storage public trait at reviewed baseline 6be58d6"
     },
     {
-      "path": "src/storage/fjall/store.rs",
+      "path": "src/storage/database/store.rs",
       "rule": "name_terms",
       "name": "clear_peer_sync_state",
       "kind": "function",
