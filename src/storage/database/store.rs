@@ -3246,4 +3246,27 @@ mod tests {
         assert_eq!(storage.reset_topic(&obligation.topic_id).unwrap(), 0);
         assert!(storage.all_sync_obligations().unwrap().is_empty());
     }
+
+    #[test]
+    fn failed_read_reported() {
+        let mut storage = DatabaseStorage::from_database(Database::memory()).unwrap();
+        // A keyspace of another database fails every read, as a damaged file does.
+        let foreign = Database::memory().keyspace("records", records_options());
+        storage.records = foreign.unwrap();
+        let (peer, topic) = (PeerId::hash(b"peer"), TopicId::hash(b"topic"));
+        let owed = storage.has_sync_obligations(&peer, &topic);
+        assert!(matches!(owed, Err(Error::Database(_))), "{owed:?}");
+    }
+
+    #[test]
+    fn unapplied_write_continues() {
+        let db = Database::memory();
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+        let busy = commonstorage::Error::new(ErrorKind::Locked, "held by a backup");
+        db.fail_next(commonstorage::Failure::BeforeChange, busy);
+        let failed = storage.next_attempt_epoch();
+        assert!(matches!(failed, Err(Error::Database(_))), "{failed:?}");
+        assert!(!storage.storage_usage().unwrap().requires_reopen);
+        storage.next_attempt_epoch().unwrap();
+    }
 }
