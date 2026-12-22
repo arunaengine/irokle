@@ -2952,6 +2952,7 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn malformed_identity_rejected() {
         use crate::Signer;
@@ -3022,6 +3023,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn large_identity_admitted() {
         use crate::oplog::Oplog;
@@ -3220,6 +3222,7 @@ mod tests {
 
     use crate::storage::database::store::*;
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn scan_skips_collision() {
         let dir = tempfile::tempdir().unwrap();
