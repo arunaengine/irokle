@@ -1,9 +1,12 @@
-//! Actual write faults in a child process, isolated from the suite's resource limits.
+//! Actual write faults in a child process, isolated from the suite's resource limits. The
+//! database in memory writes no file, so there the fault is an injected error.
 
 use std::io::Write;
 use std::process::Command;
 
-use crate::storage::FjallStorage;
+use commonstorage::{Database, DatabaseKind, ErrorKind, Failure};
+
+use crate::storage::DatabaseStorage;
 use crate::tests::support::*;
 
 #[repr(C)]
@@ -46,12 +49,26 @@ impl Drop for FileLimit {
     }
 }
 
-fn fault_child(path: &std::path::Path) {
+/// Linux EFBIG, which a write above RLIMIT_FSIZE returns.
+const FILE_TOO_LARGE: i32 = 27;
+
+/// Makes writes of `db` fail until the limit drops, or its next commit where it has no files.
+fn start_fault(db: &Database) -> Option<FileLimit> {
+    if db.path().is_some() {
+        return Some(FileLimit::zero());
+    }
+    let error = std::io::Error::from_raw_os_error(FILE_TOO_LARGE);
+    db.fail_next(Failure::BeforeChange, error.into());
+    None
+}
+
+fn fault_child(place: &Place) {
     let config = || NodeConfig {
         signer: Ed25519Signer::from_bytes(&[177; 32]),
         ..NodeConfig::default()
     };
-    let storage = FjallStorage::open(path).unwrap();
+    let db = place.database();
+    let storage = DatabaseStorage::from_database(db.clone()).unwrap();
     let node = Irokle::with_storage(storage.clone(), config()).unwrap();
     let topic = node.create_topic::<Note>(TopicConfig::default()).unwrap();
     topic
@@ -73,13 +90,14 @@ fn fault_child(path: &std::path::Path) {
         .unwrap();
     let attempts = storage.counters().transaction_attempts;
     let failed = {
-        let _limit = FileLimit::zero();
+        let _limit = start_fault(&db);
         topic.publish(Note {
             text: "failed write".into(),
         })
     };
     assert!(
-        matches!(&failed, Err(Error::ReopenRequired(::fjall::Error::Io(error))) if error.raw_os_error() == Some(27)),
+        matches!(&failed, Err(Error::ReopenRequired(error)) if error.kind() == ErrorKind::Io
+            && os_error(error).is_none_or(|code| code == FILE_TOO_LARGE)),
         "{failed:?}"
     );
     assert_eq!(storage.counters().transaction_attempts, attempts + 1);
@@ -96,13 +114,13 @@ fn fault_child(path: &std::path::Path) {
     assert!(
         matches!(
             refused,
-            Err(Error::ReopenRequired(::fjall::Error::Poisoned))
+            Err(Error::ReopenRequired(ref error)) if error.kind() == ErrorKind::Refused
         ),
         "{refused:?}"
     );
     assert_eq!(storage.counters().transaction_attempts, attempts + 2);
-    drop((topic, node, storage));
-    let storage = FjallStorage::open(path).unwrap();
+    drop((topic, node, storage, db));
+    let storage = place.store();
     let recovered = storage.list_op_ids(&id).unwrap();
     assert!(!storage.storage_usage().unwrap().requires_reopen);
     assert_eq!(
@@ -156,22 +174,45 @@ fn write_fault_recovers() {
     isolated("write_fault_recovers", fault_child);
 }
 
-fn isolated(name: &str, child: impl FnOnce(&std::path::Path)) {
+/// The system error behind a database error, if the database passes it on.
+fn os_error(error: &commonstorage::Error) -> Option<i32> {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
+            return cause.raw_os_error();
+        }
+        source = cause.source();
+    }
+    None
+}
+
+fn isolated(name: &str, child: impl Fn(&Place)) {
     if let Some(path) = std::env::var_os("IROKLE_WRITE_CHILD") {
-        child(std::path::Path::new(&path));
+        let kind = std::env::var("IROKLE_WRITE_KIND").unwrap().parse().unwrap();
+        child(&Place::new(kind, std::path::Path::new(&path)));
         return;
     }
+    for kind in built_kinds() {
+        match kind {
+            DatabaseKind::Memory => child(&Place::new(kind, std::path::Path::new(""))),
+            durable => run_child(name, durable),
+        }
+    }
+}
+
+fn run_child(name: &str, kind: DatabaseKind) {
     let directory = tempfile::tempdir().unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .arg(format!("tests::storage_full::{name}"))
         .args(["--exact", "--nocapture", "--test-threads=1"])
         .env("IROKLE_WRITE_CHILD", directory.path())
+        .env("IROKLE_WRITE_KIND", kind.label())
         .output()
         .unwrap();
     if let Some(path) = std::env::var_os("IROKLE_FAULT_LOG") {
         let mut log = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+            .append(true)
+            .create(true)
             .open(path)
             .unwrap();
         log.write_all(&output.stdout).unwrap();
@@ -180,7 +221,7 @@ fn isolated(name: &str, child: impl FnOnce(&std::path::Path)) {
     if !output.status.success() {
         let preserved = directory.keep();
         panic!(
-            "fault child failed; database retained at {preserved:?}: {} {}",
+            "{kind} fault child failed; database retained at {preserved:?}: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -188,7 +229,7 @@ fn isolated(name: &str, child: impl FnOnce(&std::path::Path)) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("fault_recovered"));
 }
 
-fn namespace_fault(path: &std::path::Path, point: crate::storage::Hook) {
+fn namespace_fault(place: &Place, point: crate::storage::Hook) {
     use crate::storage::{AdmissionEffects, Hook};
     use crate::tests::clock_staging::{assert_clocks, clock_nodes};
     use crate::tests::ownership::fjall::{assert_hidden, staged};
@@ -197,17 +238,17 @@ fn namespace_fault(path: &std::path::Path, point: crate::storage::Hook) {
     let source = crate::tests::progress::reverse_chain(MemoryStorage::new(), 1300);
     let topic = source.topic_id;
     let ops = oplog::topological(source.log.storage(), &topic).unwrap();
-    let db = ::fjall::OptimisticTxDatabase::builder(path).open().unwrap();
-    let storage = FjallStorage::from_database(db.clone()).unwrap();
+    let db = place.database();
+    let storage = DatabaseStorage::from_database(db.clone()).unwrap();
     let (provisional, state) = staged(&storage, source.genesis.signed.body.author, topic, &ops);
     assert!(clock_nodes(&db, "bootstrap-0", topic) > 4096);
     let nth = if point == Hook::CopyChunk { 1 } else { 0 };
     let seen = Arc::new(AtomicUsize::new(0));
     let limit = Arc::new(std::sync::Mutex::new(None));
-    let (entered, armed) = (Arc::clone(&seen), Arc::clone(&limit));
+    let (entered, armed, failing) = (Arc::clone(&seen), Arc::clone(&limit), db.clone());
     storage.set_hook(move |at| {
         if at == point && entered.fetch_add(1, Ordering::SeqCst) == nth {
-            *armed.lock().unwrap() = Some(FileLimit::zero());
+            *armed.lock().unwrap() = start_fault(&failing);
         }
         Ok(())
     });
@@ -225,11 +266,11 @@ fn namespace_fault(path: &std::path::Path, point: crate::storage::Hook) {
     );
     assert_hidden(&storage, topic, ops[0].signed.body.actor_id, &ops);
     assert!(matches!(
-        storage.persist(::fjall::PersistMode::SyncAll),
-        Err(Error::ReopenRequired(::fjall::Error::Poisoned))
+        storage.persist(commonstorage::Durability::SyncAll),
+        Err(Error::ReopenRequired(error)) if error.kind() == ErrorKind::Refused
     ));
     drop((storage, db));
-    let storage = FjallStorage::open(path).unwrap();
+    let storage = place.store();
     if point == Hook::DeleteChunk {
         assert_hidden(&storage, topic, ops[0].signed.body.actor_id, &ops);
     } else {
@@ -249,28 +290,28 @@ fn namespace_fault(path: &std::path::Path, point: crate::storage::Hook) {
         .open_provisional(other.reader, other.topic_id, other.genesis.id, 2_000)
         .unwrap();
     drop(storage);
-    let db = ::fjall::OptimisticTxDatabase::builder(path).open().unwrap();
+    let db = place.database();
     assert_eq!(clock_nodes(&db, "bootstrap-0", topic), 0);
     println!("fault_recovered namespace={point:?}");
 }
 
 #[test]
 fn copy_fault_recovers() {
-    isolated("copy_fault_recovers", |path| {
-        namespace_fault(path, crate::storage::Hook::CopyChunk)
+    isolated("copy_fault_recovers", |place| {
+        namespace_fault(place, crate::storage::Hook::CopyChunk)
     });
 }
 
 #[test]
 fn publish_fault_recovers() {
-    isolated("publish_fault_recovers", |path| {
-        namespace_fault(path, crate::storage::Hook::Publish)
+    isolated("publish_fault_recovers", |place| {
+        namespace_fault(place, crate::storage::Hook::Publish)
     });
 }
 
 #[test]
 fn clearing_fault_recovers() {
-    isolated("clearing_fault_recovers", |path| {
-        namespace_fault(path, crate::storage::Hook::DeleteChunk)
+    isolated("clearing_fault_recovers", |place| {
+        namespace_fault(place, crate::storage::Hook::DeleteChunk)
     });
 }

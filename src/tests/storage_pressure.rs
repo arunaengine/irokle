@@ -2,25 +2,26 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::storage::{FjallStorage, StorageDomain, StoragePressure};
+use crate::storage::{DatabaseStorage, StorageDomain, StoragePressure};
 use crate::tests::ownership::{bytes, history, stage};
 use crate::tests::support::*;
 
 #[test]
 fn pressure_preserves_recovery() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = ::fjall::OptimisticTxDatabase::builder(directory.path())
-        .open()
-        .unwrap();
+    each_database(assert_recovery_room);
+}
+
+fn assert_recovery_room(place: &Place) {
+    let db = place.database();
     let available = Arc::new(AtomicU64::new(1024 * 1024 * 1024));
     let free = Arc::clone(&available);
-    let storage = FjallStorage::from_database(db.clone())
+    let storage = DatabaseStorage::from_database(db.clone())
         .unwrap()
         .with_storage_pressure(
             StoragePressure::default().with_probe(move |_| Ok(free.load(Ordering::SeqCst))),
         )
         .unwrap();
-    let other = FjallStorage::from_database(db).unwrap();
+    let other = DatabaseStorage::from_database(db).unwrap();
     let (source, topic, ops) = history(171, 4, 128);
     let provisional = storage
         .open_provisional(source.peer_id(), topic, ops[0].id, 1000)
@@ -58,10 +59,13 @@ fn pressure_preserves_recovery() {
 
 #[test]
 fn metadata_nodes_charged() {
+    each_database(assert_nodes_charged);
+}
+
+fn assert_nodes_charged(place: &Place) {
     let source = crate::tests::progress::reverse_chain(MemoryStorage::new(), 33);
     let ops = oplog::topological(source.log.storage(), &source.topic_id).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let storage = FjallStorage::open(directory.path()).unwrap();
+    let storage = place.store();
     let (provisional, state) = crate::tests::ownership::fjall::staged(
         &storage,
         source.genesis.signed.body.author,
@@ -86,11 +90,14 @@ fn metadata_nodes_charged() {
 
 #[test]
 fn small_buffers_progress() {
+    each_database(assert_buffers_progress);
+}
+
+fn assert_buffers_progress(place: &Place) {
     let source = crate::tests::progress::reverse_chain(MemoryStorage::new(), 129);
     let topic = source.topic_id;
     let ops = oplog::topological(source.log.storage(), &topic).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let storage = FjallStorage::open(directory.path()).unwrap();
+    let storage = place.store();
     let (provisional, state) =
         crate::tests::ownership::fjall::staged(&storage, ops[0].signed.body.author, topic, &ops);
     let mut pressure = StoragePressure::default();
@@ -117,7 +124,7 @@ fn small_buffers_progress() {
     assert_eq!(usage.reserved.values().sum::<u64>(), 0);
     assert!(usage.peak_reserved[&StorageDomain::Activation] <= 96 * 1024);
     drop(storage);
-    let reopened = FjallStorage::open(directory.path()).unwrap();
+    let reopened = place.store();
     for op in ops {
         assert_eq!(reopened.get_op(&op.id).unwrap(), Some(op.clone()));
         assert_eq!(
@@ -129,30 +136,31 @@ fn small_buffers_progress() {
 
 #[test]
 fn small_migration_progress() {
+    each_database(assert_migration_progress);
+}
+
+fn assert_migration_progress(place: &Place) {
     let source = crate::tests::progress::reverse_chain(MemoryStorage::new(), 129);
     let topic = source.topic_id;
     let ops = oplog::topological(source.log.storage(), &topic).unwrap();
-    let directory = tempfile::tempdir().unwrap();
     {
-        let db = ::fjall::OptimisticTxDatabase::builder(directory.path())
-            .open()
-            .unwrap();
-        let storage = FjallStorage::from_database(db.clone()).unwrap();
+        let db = place.database();
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
         oplog::Oplog::with_storage(storage)
             .receive_ops(ops.clone())
             .unwrap();
         let records = db
-            .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
+            .keyspace("records", commonstorage::KeyspaceOptions::default())
             .unwrap();
-        let mut tx = db.write_tx().unwrap();
+        let mut tx = db.transaction().unwrap();
         crate::storage::write_legacy_metas(&mut tx, &records).unwrap();
         tx.insert(&records, b"sv", postcard::to_allocvec(&1_u32).unwrap());
-        tx.commit().unwrap().unwrap();
-        db.persist(::fjall::PersistMode::SyncAll).unwrap();
+        tx.commit().unwrap();
+        db.sync(commonstorage::Durability::SyncAll).unwrap();
     }
     let mut pressure = StoragePressure::default();
     pressure.recovery_buffer_bytes = 256 * 1024;
-    let storage = FjallStorage::open_with_pressure(directory.path(), pressure).unwrap();
+    let storage = DatabaseStorage::from_database_pressure(place.database(), pressure).unwrap();
     assert!(!storage.migrating().unwrap());
     assert!(storage.topic_state(&topic).unwrap().is_some());
     for op in ops {
