@@ -170,6 +170,10 @@ Durable Iroh nodes must reopen the same database path and reuse the same Iroh se
 
 `DatabaseStorage::open` persists every commit with `SyncAll`. With `Durability::Buffer`, an acknowledgement can precede durability until the application calls `persist`. An uncertain commit returns `Error::ReopenRequired`, and the application must reopen the store before writing again. A schema 1 store is upgraded in bounded steps when it is opened, and an interrupted upgrade continues on the next open.
 
+`Irokle::create_events` appends events of many topics in one transaction or none of them. Each `BoundEvent` names the genesis its topic must still have, and the operations are the ones that single publishes would create. The call schedules no replication, so the caller starts the sync. A custom backend without `Storage::put_admitted_batches` refuses events of several topics.
+
+A `DatabaseStorage` that syncs its commits lets admissions that wait at the same time share one disk sync, and it admits the topics of one received stream together. An operation is on disk before anyone can read it.
+
 `Irokle::recheck_topics` and the integrity scan check that every stored record and dependency is present. They do not decode and rehash every signed payload, so they are not a cryptographic scrub of a backup.
 
 The transport-neutral receive methods and `Storage::put_admitted_batch` are trusted boundaries. The Iroh adapter authenticates the sending peer, applies the introduction whitelist and enforces frame and session limits. A custom transport must bind the peer id it passes to an authenticated connection and apply the same limits. A custom storage backend must keep the atomic snapshot and commit checks each `Storage` method documents.
