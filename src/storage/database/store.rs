@@ -240,8 +240,9 @@ impl DatabaseStorage {
         Self::open_durability(path, Durability::SyncAll)
     }
 
-    /// Open storage with an explicit transaction durability: `SyncAll` syncs every
-    /// transaction, and `Buffer` skips that fsync for callers with their own durability boundary.
+    /// Open storage with an explicit transaction durability: `SyncAll` syncs every transaction
+    /// but those of peer acks, statuses and buffered ops, and `Buffer` skips that fsync for
+    /// callers with their own durability boundary.
     pub fn open_durability(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
         Self::from_database_durability(open_folder(path.as_ref())?, durability)
     }
@@ -699,7 +700,7 @@ impl DatabaseStorage {
         Ok(usage)
     }
 
-    fn begin_write(&self, recovery: bool) -> Result<Transaction> {
+    fn begin_write(&self, recovery: bool, durability: Durability) -> Result<Transaction> {
         let reservation = self.pressure.begin(recovery, || {
             // Compaction may rewrite the whole database. Rows changed in place only grow the log.
             let growth = match self.db.strengths().deletes_in_place {
@@ -715,29 +716,40 @@ impl DatabaseStorage {
                 ErrorKind::Refused => Error::ReopenRequired(error),
                 _ => Error::Database(error),
             })?
-            .durability(self.durability);
+            .durability(durability);
         Ok(Transaction::new(inner, reservation))
     }
 
     pub(super) fn transaction<R>(&self, f: impl FnMut(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.transaction_kind(true, f)
+        self.transaction_kind(true, self.durability, f)
     }
 
     pub(super) fn transaction_bulk<R>(
         &self,
         f: impl FnMut(&mut Transaction) -> Result<R>,
     ) -> Result<R> {
-        self.transaction_kind(false, f)
+        self.transaction_kind(false, self.durability, f)
+    }
+
+    /// Commits records that peers or later calls bring back: acks, statuses and buffered ops.
+    /// They reach the disk with the next synced commit. A power loss before it may take the
+    /// newest of them, but never an op, since commits survive in their order.
+    pub(super) fn transaction_relearned<R>(
+        &self,
+        f: impl FnMut(&mut Transaction) -> Result<R>,
+    ) -> Result<R> {
+        self.transaction_kind(true, Durability::Buffer, f)
     }
 
     fn transaction_kind<R>(
         &self,
         recovery: bool,
+        durability: Durability,
         mut f: impl FnMut(&mut Transaction) -> Result<R>,
     ) -> Result<R> {
         for _ in 0..64 {
             self.counters.count_attempt();
-            let mut tx = self.begin_write(recovery)?;
+            let mut tx = self.begin_write(recovery, durability)?;
             let result = match &self.namespace {
                 Some(fence) => {
                     Self::tx_fence_write(&tx, fence)?;
@@ -760,7 +772,7 @@ impl DatabaseStorage {
     /// admission writes whose caller owns the whole retry budget.
     fn transaction_once<R>(&self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
         self.counters.count_attempt();
-        let mut tx = self.begin_write(false)?;
+        let mut tx = self.begin_write(false, self.durability)?;
         let result = match &self.namespace {
             Some(fence) => {
                 Self::tx_fence_write(&tx, fence)?;
@@ -1986,7 +1998,7 @@ impl Storage for DatabaseStorage {
         genesis: Option<OpId>,
     ) -> Result<()> {
         let charge = Self::pending_charge(&op, &meta)?;
-        self.transaction_bulk(|tx| {
+        self.transaction_kind(false, Durability::Buffer, |tx| {
             if let Some(genesis) = genesis {
                 let state: Option<TopicState> =
                     Self::tx_get(tx, &self.records, Self::key_id(b"ts", &meta.topic_id))?;
@@ -2025,7 +2037,7 @@ impl Storage for DatabaseStorage {
         Ok(Self::tx_pending_record(&self.snapshot()?, &self.records, op_id)?.is_some())
     }
     fn remove_pending_op(&self, op_id: &OpId) -> Result<()> {
-        self.transaction(|tx| Self::tx_remove_pending(tx, &self.records, op_id))
+        self.transaction_relearned(|tx| Self::tx_remove_pending(tx, &self.records, op_id))
     }
     fn expire_pending(&self, now_ms: u64, max_idle_ms: u64) -> Result<usize> {
         self.expire_pending_ops(now_ms, max_idle_ms)
@@ -2078,7 +2090,7 @@ impl Storage for DatabaseStorage {
     }
 
     fn apply_peer_ack(&self, ack: PeerAck) -> Result<usize> {
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             let commit = Self::tx_ack_commit(tx, &self.records, &ack)??;
             Self::tx_apply_ack(tx, &self.records, &ack, commit)
         })
@@ -2088,7 +2100,7 @@ impl Storage for DatabaseStorage {
         if acks.is_empty() {
             return Ok(Vec::new());
         }
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             let mut results = Vec::with_capacity(acks.len());
             for ack in &acks {
                 match Self::tx_ack_commit(tx, &self.records, ack)? {
@@ -2156,15 +2168,13 @@ impl Storage for DatabaseStorage {
     }
 
     fn put_sync_status(&self, status: SyncPeerStatus) -> Result<()> {
-        self.put(
-            [
-                b"ss".as_slice(),
-                status.topic_id.as_ref(),
-                status.peer_id.as_ref(),
-            ]
-            .concat(),
-            &status,
-        )
+        let key = [
+            b"ss".as_slice(),
+            status.topic_id.as_ref(),
+            status.peer_id.as_ref(),
+        ]
+        .concat();
+        self.transaction_relearned(|tx| tx.put(&self.records, &key, &status))
     }
 
     fn update_sync_status(
@@ -2174,7 +2184,7 @@ impl Storage for DatabaseStorage {
         update: &SyncStatusUpdate,
     ) -> Result<SyncPeerStatus> {
         let key = [b"ss".as_slice(), topic_id.as_ref(), peer_id.as_ref()].concat();
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             let mut status = Readable::get(tx, &self.records, key.as_slice())?
                 .map(|bytes| decode_status(bytes.as_ref()))
                 .transpose()?

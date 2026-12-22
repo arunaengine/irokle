@@ -303,9 +303,9 @@ pub trait Storage: Clone + Send + Sync + 'static {
         expected_genesis: Option<OpId>,
     ) -> Result<()>;
     fn all_sync_obligations(&self) -> Result<Vec<SyncObligation>>;
-    /// Atomically persist `ack` and clear the obligations it satisfies, returning how many, in one
-    /// durable write conditioned on the topic's current incarnation and membership; otherwise
-    /// [`crate::Error::StaleIncarnation`] or [`crate::Error::NotTopicMember`].
+    /// Atomically store `ack` and clear the obligations it satisfies, returning how many, if the
+    /// topic's current incarnation and membership allow it; otherwise `StaleIncarnation` or
+    /// `NotTopicMember`. A power loss may undo it as a whole, since the peer proves it again.
     fn apply_peer_ack(&self, ack: PeerAck) -> Result<usize>;
     /// Apply acks in order as [`Storage::apply_peer_ack`] would, one result per ack, so one
     /// uncertifiable ack neither commits nor discards the rest. Backend failures use the outer

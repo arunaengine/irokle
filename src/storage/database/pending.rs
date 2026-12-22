@@ -243,7 +243,7 @@ impl DatabaseStorage {
     /// See [`crate::storage::Storage::expire_pending`]. One transaction times the
     /// buffered ops, then each expired op and its waiters go in their own.
     pub(super) fn expire_pending_ops(&self, now_ms: u64, max_idle_ms: u64) -> Result<usize> {
-        let expired = self.transaction(|tx| {
+        let expired = self.transaction_relearned(|tx| {
             let mut since = std::collections::BTreeMap::new();
             for item in Readable::prefix(tx, &self.records, SINCE) {
                 let (item_key, value) = item.into_inner()?;
@@ -269,7 +269,7 @@ impl DatabaseStorage {
         })?;
         let mut removed = 0;
         for id in expired {
-            removed += self.transaction(|tx| {
+            removed += self.transaction_relearned(|tx| {
                 let mut subtree = Self::tx_waiter_closure(tx, &self.records, &id)?;
                 subtree.insert(id);
                 let mut removed = 0;

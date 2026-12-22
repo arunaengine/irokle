@@ -373,7 +373,7 @@ impl DatabaseStorage {
     ) -> Result<()> {
         self.main_store()?;
         let key = namespace_key(&provisional.source, &provisional.topic_id);
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             if let Some(mut record) =
                 Self::tx_get::<NamespaceRecord>(tx, &self.records, key.as_slice())?
                 && record.provisional.session == provisional.session
