@@ -281,14 +281,14 @@ fn opposite_orders_finish() {
 
 #[cfg(feature = "fjall")]
 mod fjall {
-    use crate::storage::FjallStorage;
+    use crate::storage::DatabaseStorage;
     use crate::tests::batches::*;
 
     /// Without a joint transaction a store refuses several topics before it writes any.
     #[test]
     fn several_topics_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let batches = vec![next_batch(&storage, 1), next_batch(&storage, 2)];
         let error = refused_together(&storage, batches);
         assert!(matches!(error, Error::Storage(_)));
@@ -311,7 +311,7 @@ mod fjall {
         let expected = append_singly(&single, &shapes, &events);
 
         let dir = tempfile::tempdir().unwrap();
-        let log = shapes.log(FjallStorage::open(dir.path()).unwrap());
+        let log = shapes.log(DatabaseStorage::open(dir.path()).unwrap());
         let attempts = log.storage().counters().transaction_attempts;
         let ops = log.create_events(&events, &shapes.owner).unwrap();
         assert_eq!(ops, expected);
@@ -319,7 +319,7 @@ mod fjall {
         assert_eq!(after - attempts, 1);
         drop(log);
 
-        let reopened = Oplog::with_storage(FjallStorage::open(dir.path()).unwrap());
+        let reopened = Oplog::with_storage(DatabaseStorage::open(dir.path()).unwrap());
         assert_eq!(shapes.views(&reopened), shapes.views(&single));
     }
 }
