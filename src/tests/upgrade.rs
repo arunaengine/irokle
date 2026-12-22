@@ -3,12 +3,16 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::storage::{self as crate_storage, FjallStorage, SyncObligation};
+use crate::storage::{self as crate_storage, DatabaseStorage, SyncObligation};
+use crate::tests::ownership::fjall::staged;
+use crate::tests::progress::reverse_chain;
 use crate::tests::support::*;
 use crate::{SyncPeerState, SyncPeerStatus};
 
 /// A database written by a schema 1 commit, see `tests/fixtures/README.md`.
 const FIXTURE: &str = "fjall-schema1-24417de";
+/// A current database written by a commit that used Fjall directly.
+const DIRECT: &str = "fjall-schema2-96ac409";
 
 /// A fresh copy of a committed fixture, so no test opens the originals.
 fn fixture_copy(name: &str) -> tempfile::TempDir {
@@ -57,12 +61,12 @@ impl Manifest {
 }
 
 fn raw_records(path: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let db = fjall::OptimisticTxDatabase::builder(path).open().unwrap();
+    let db = open_database(path);
     let records = db
-        .keyspace("records", fjall::KeyspaceCreateOptions::default)
+        .keyspace("records", commonstorage::KeyspaceOptions::default())
         .unwrap();
-    let tx = db.read_tx();
-    fjall::Readable::iter(&tx, &records)
+    let tx = db.snapshot();
+    commonstorage::Readable::iter(&tx, &records)
         .map(|item| {
             let (key, value) = item.into_inner().unwrap();
             (key.to_vec(), value.to_vec())
@@ -75,19 +79,114 @@ fn raw_write(path: &Path, key: &[u8], value: Vec<u8>) {
 }
 
 fn raw_writes(path: &Path, items: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
-    let db = fjall::OptimisticTxDatabase::builder(path).open().unwrap();
+    let db = open_database(path);
     let records = db
-        .keyspace("records", fjall::KeyspaceCreateOptions::default)
+        .keyspace("records", commonstorage::KeyspaceOptions::default())
         .unwrap();
-    let mut tx = db.write_tx().unwrap();
+    let mut tx = db.transaction().unwrap();
     for (key, value) in items {
         tx.insert(&records, key, value);
     }
-    tx.commit().unwrap().unwrap();
+    tx.commit().unwrap();
 }
 
 fn stored_version(path: &Path) -> u32 {
     postcard::from_bytes(&raw_records(path)[b"sv".as_slice()]).unwrap()
+}
+
+/// Fills an empty store with records of every kind and returns the ops of its largest topic,
+/// one of them still missing. Keys and times are fixed, so every run writes the same rows.
+fn fill(storage: &DatabaseStorage) -> Vec<Op> {
+    let source = reverse_chain(MemoryStorage::new(), 36);
+    let (topic, reader) = (source.topic_id, source.reader);
+    let ops = oplog::topological(source.log.storage(), &topic).unwrap();
+    let author = ops[0].signed.body.author;
+    let log = oplog::Oplog::with_storage(storage.clone());
+    log.receive_ops(ops[..35].to_vec()).unwrap();
+    log.receive_ops_from_peer(Some(author), vec![ops[36].clone()])
+        .unwrap();
+
+    let genesis = Some(ops[0].id);
+    let clock = |index: usize| {
+        let meta = source.log.storage().get_meta(&ops[index].id);
+        meta.unwrap().unwrap().observed_clock
+    };
+    for obligation in [
+        SyncObligation::clock(reader, topic, clock(34)),
+        SyncObligation::repair(reader, topic, [ops[20].id].into()),
+    ] {
+        storage.put_sync_obligation(obligation, genesis).unwrap();
+    }
+    let ack = crate_storage::PeerAck {
+        peer_id: reader,
+        topic_id: topic,
+        genesis,
+        heads: [ops[10].id].into(),
+        clock: clock(11),
+    };
+    storage.apply_peer_ack(ack).unwrap();
+    let update = crate_storage::SyncStatusUpdate {
+        failed_attempts: 1,
+        last_attempt_ms: Some(1_000),
+        attempt: Some((storage.next_attempt_epoch().unwrap(), 1)),
+        ..Default::default()
+    };
+    storage
+        .update_sync_status(&reader, &topic, &update)
+        .unwrap();
+
+    // The smaller genesis replaces the local one and leaves a record in the eviction journal.
+    let fork = TopicId::hash(b"eviction-journal-topic");
+    let peers = [91, 92].map(|seed| Ed25519Signer::from_bytes(&[seed; 32]).peer_id());
+    let (local, ..) = forked_side(storage.clone(), fork, 91, [peers[1]], "acknowledged");
+    let (_, _, winner, event) = forked_side(MemoryStorage::new(), fork, 92, [peers[0]], "winner");
+    local
+        .receive_ops_from_peer_evicting(Some(peers[1]), vec![winner, event])
+        .unwrap();
+
+    let other = reverse_chain(MemoryStorage::new(), 3);
+    let other_ops = oplog::topological(other.log.storage(), &other.topic_id).unwrap();
+    staged(storage, author, other.topic_id, &other_ops);
+    ops
+}
+
+/// Every row of every keyspace.
+fn all_rows(path: &Path) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
+    let db = open_database(path);
+    let mut out = BTreeMap::new();
+    for name in db.keyspace_names().unwrap() {
+        let rows = db.keyspace(&name, commonstorage::KeyspaceOptions::default());
+        for item in rows.unwrap().iter() {
+            let (key, value) = item.into_inner().unwrap();
+            out.insert((name.clone(), key.to_vec()), value.to_vec());
+        }
+    }
+    out
+}
+
+/// An older store holds the rows today's code writes for the same calls, byte for byte, and
+/// goes on from them.
+#[test]
+fn reads_direct_store() {
+    let dir = fixture_copy(DIRECT);
+    let path = dir.path().join("db");
+    let fresh = tempfile::tempdir().unwrap();
+    let ops = fill(&DatabaseStorage::open(fresh.path()).unwrap());
+    let (stored, written) = (all_rows(&path), all_rows(fresh.path()));
+    assert!(stored.keys().eq(written.keys()));
+    assert!(stored == written);
+
+    let storage = DatabaseStorage::open(&path).unwrap();
+    let topic = ops[0].signed.body.topic_id;
+    let log = oplog::Oplog::with_storage(storage.clone());
+    log.receive_ops(vec![ops[35].clone()]).unwrap();
+    let provisional = storage.provisional_topics().unwrap().pop().unwrap();
+    storage.discard_provisional(&provisional).unwrap();
+    drop((log, storage));
+    let storage = DatabaseStorage::open(&path).unwrap();
+    assert_eq!(oplog::topological(&storage, &topic).unwrap(), ops);
+    assert_eq!(storage.pending_evictions().unwrap().len(), 1);
+    assert!(storage.slot_bytes().unwrap().is_empty());
 }
 
 /// Open a copied fixture on the current code and check every record the old
@@ -97,9 +196,9 @@ fn upgrades_schema_one() {
     let dir = fixture_copy(FIXTURE);
     let m = Manifest::read(dir.path());
     let path = dir.path().join("db");
-    drop(FjallStorage::open(&path).unwrap());
+    drop(DatabaseStorage::open(&path).unwrap());
     assert_eq!(stored_version(&path), 2);
-    let storage = FjallStorage::open(&path).unwrap();
+    let storage = DatabaseStorage::open(&path).unwrap();
 
     let topic: TopicId = m.id("topic");
     let [x, y, z] = ["peer_x", "peer_y", "peer_z"].map(|key| m.id::<PeerId>(key));
@@ -213,16 +312,14 @@ fn concurrent_open_agrees() {
     let m = Manifest::read(dir.path());
     let (topic, dep) = (m.id::<TopicId>("topic"), m.id::<OpId>("dep"));
     let z = m.id::<PeerId>("peer_z");
-    let db = fjall::OptimisticTxDatabase::builder(dir.path().join("db"))
-        .open()
-        .unwrap();
+    let db = open_database(dir.path().join("db"));
     let barrier = Arc::new(Barrier::new(2));
     let openers = (0..2)
         .map(|_| {
             let (db, barrier) = (db.clone(), Arc::clone(&barrier));
             thread::spawn(move || {
                 barrier.wait();
-                let storage = FjallStorage::from_database(db).unwrap();
+                let storage = DatabaseStorage::from_database(db).unwrap();
                 format!(
                     "{:?}",
                     (
@@ -257,12 +354,12 @@ fn upgrade_rolls_back() {
         .find(|(key, _)| key.starts_with(b"po"))
         .unwrap();
     raw_write(&path, &key, vec![0xff; 3]);
-    assert!(FjallStorage::open(&path).is_err());
+    assert!(DatabaseStorage::open(&path).is_err());
     assert_eq!(raw_records(&path).get(&key), Some(&vec![0xff; 3]));
     assert_eq!(stored_version(&path), 1);
 
     raw_write(&path, &key, value);
-    drop(FjallStorage::open(&path).unwrap());
+    drop(DatabaseStorage::open(&path).unwrap());
     assert_eq!(stored_version(&path), 2);
 }
 
@@ -273,7 +370,7 @@ fn refuses_future_version() {
     raw_write(&path, b"sv", postcard::to_allocvec(&99_u32).unwrap());
     let before = raw_records(&path);
     assert!(matches!(
-        FjallStorage::open(&path),
+        DatabaseStorage::open(&path),
         Err(Error::Storage(message)) if message.contains("unsupported")
     ));
     assert_eq!(raw_records(&path), before);
@@ -298,7 +395,7 @@ fn reopen_keeps_progress() {
             default_write_concern: WriteConcern::Local,
             peer_whitelist: None,
         };
-        Irokle::with_storage(FjallStorage::open(&path).unwrap(), config).unwrap()
+        Irokle::with_storage(DatabaseStorage::open(&path).unwrap(), config).unwrap()
     };
     let (writer, source) = (node(181), node(183));
     let absent = node(182).peer_id();
@@ -349,7 +446,7 @@ fn reopen_keeps_progress() {
         .sync_obligations(&absent, &topic_id)
         .unwrap();
     assert!(obligation_covers(reader.storage(), &owed, &written));
-    let remaining = |node: &Irokle<FjallStorage>| {
+    let remaining = |node: &Irokle<DatabaseStorage>| {
         node.open_topic::<Note>(topic_id)
             .unwrap()
             .history_after(&cursor, HistoryOrder::OldestFirst)
@@ -464,7 +561,7 @@ fn upgrade_spans_steps() {
             )
         }),
     );
-    let storage = FjallStorage::open(&path).unwrap();
+    let storage = DatabaseStorage::open(&path).unwrap();
     let acks = storage.peer_acks(&topic).unwrap();
     assert_eq!(acks.len(), peers.len());
     assert!(acks.iter().all(|ack| ack.genesis.is_none()));
@@ -480,10 +577,10 @@ fn upgrade_resumes() {
     for steps in 0.. {
         let dir = fixture_copy(FIXTURE);
         let path = dir.path().join("db");
-        FjallStorage::open_interrupted(&path, steps).unwrap();
+        DatabaseStorage::open_interrupted(&path, steps).unwrap();
         let raw = raw_records(&path);
         let stopped = stored_version(&path) == 1 || raw.contains_key(b"sm".as_slice());
-        let storage = FjallStorage::open(&path).unwrap();
+        let storage = DatabaseStorage::open(&path).unwrap();
         assert!(!storage.migrating().unwrap(), "{steps} steps");
         for (id, meta) in &metas {
             assert_eq!(

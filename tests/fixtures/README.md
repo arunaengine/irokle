@@ -8,10 +8,16 @@ place, because opening a database changes it.
 | Directory | Commit | Layout |
 | --- | --- | --- |
 | `fjall-schema1-24417de` | 24417de220b2c9964f9622eec97834a9b68c5bf7 | schema 1 |
+| `fjall-schema2-96ac409` | 96ac409cd6eaef5aa0952a1aef685ab463502d70 | schema 2 |
 
-## Contents
+`fjall-schema2-96ac409` holds only `db/`, the Fjall database of the last commit
+that used Fjall directly. The function `fill` in `src/tests/upgrade.rs` wrote it
+with fixed keys and times, so the test compares every row with what the current
+code writes. It was flushed and opened once more like the database below.
 
-Every directory has:
+## Contents of `fjall-schema1-24417de`
+
+The directory has:
 
 - `db/`: the Fjall database.
 - `manifest.json`: the topic, op and peer ids the tests need.
