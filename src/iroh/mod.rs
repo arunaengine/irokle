@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::node::Ahead;
 use crate::sync::{SyncMessage, SyncSummary};
 use crate::{Irokle, MemoryStorage, PeerId, ReceiveOutcome, Storage, TopicEviction};
 
@@ -2849,6 +2850,22 @@ impl<S: Storage> SharedNet<S> {
         let mut summaries = BTreeMap::new();
         let mut outcomes = BTreeMap::new();
         let mut received = BTreeSet::new();
+        // The loop below ends at a response outside the group, so nothing behind one is taken.
+        let data = responses
+            .iter()
+            .take_while(|response| {
+                !matches!(response, SyncMessage::Open(_) | SyncMessage::Fingerprint(_))
+                    && message_topic_id(response).is_some_and(|id| group_topics.contains(&id))
+            })
+            .filter_map(|response| match response {
+                SyncMessage::Data(data) => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let ahead = self.node.admit_ahead(remote_peer_id, &data, |state| {
+            let genesis = geneses.get(&state.topic_id).copied().flatten();
+            genesis.is_none_or(|genesis| genesis == state.genesis)
+        });
         for response in responses {
             match response {
                 SyncMessage::Ack(ack) if group_topics.contains(&ack.topic_id) => {
@@ -2912,6 +2929,7 @@ impl<S: Storage> SharedNet<S> {
                                 remote_peer_id,
                                 data,
                                 geneses.get(&data_topic_id).copied().flatten(),
+                                &ahead,
                             )
                         });
                     match received {
@@ -3315,6 +3333,11 @@ impl<S: Storage> SharedNet<S> {
         })?;
         exchange::stream_fits(&messages, self.limits)?;
         let mut session = SyncSession::new(peer);
+        let source = peer_from_endpoint(peer);
+        let data = session::receivable_data(source, &messages);
+        session.ahead = self
+            .node
+            .admit_ahead(source, &data, |state| may_open_topic(state, source));
         for message in messages {
             session.handle(self, message)?;
             session.hold(&self.budget)?;
@@ -3396,6 +3419,7 @@ impl<S: Storage> SharedNet<S> {
         &self,
         message: SyncMessage,
         remote_peer_id: Option<PeerId>,
+        ahead: &Ahead,
     ) -> io::Result<Vec<SyncMessage>> {
         match message {
             SyncMessage::Open(open) => {
@@ -3509,7 +3533,7 @@ impl<S: Storage> SharedNet<S> {
                     .map_err(invalid_data)?;
                 let outcome = self
                     .node
-                    .receive_sync_outcome(source_peer, data)
+                    .receive_after(source_peer, data, ahead)
                     .map_err(|mut error| {
                         if let crate::Error::ReceiveCommitted { evictions, .. } = &mut error {
                             self.forward_evictions(std::mem::take(evictions));

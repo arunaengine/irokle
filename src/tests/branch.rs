@@ -802,6 +802,7 @@ mod iroh {
                             ops: vec![op],
                         },
                         Some(genesis),
+                        &node::Ahead::default(),
                     )
                 }
             });

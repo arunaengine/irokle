@@ -7,7 +7,8 @@ use std::io;
 use std::sync::Arc;
 
 use crate::net::frame::MAX_SYNC_DATA_OPS_PER_MESSAGE as MAX_DATA_OPS;
-use crate::sync::SyncMessage;
+use crate::node::Ahead;
+use crate::sync::{SyncData, SyncMessage};
 use crate::{PeerId, Storage};
 
 use crate::net::iroh::budget::{ByteBudget, Charge, OwnedClass, Pool};
@@ -36,6 +37,28 @@ fn failure_scope(message: &SyncMessage) -> Option<crate::sync::SyncFailure> {
     Some(crate::sync::SyncFailure { topic_id, code })
 }
 
+/// The data in `messages` that a session of `peer` would receive. It ends where the session
+/// could fail the whole stream, so nothing behind such a message is taken.
+pub(super) fn receivable_data(peer: PeerId, messages: &[SyncMessage]) -> Vec<&SyncData> {
+    let mut opened = None;
+    let mut received = Vec::new();
+    for message in messages {
+        match message {
+            SyncMessage::Open(open)
+                if open.protocol.as_bytes() == IROKLE_SYNC_ALPN && open.peer_id == peer =>
+            {
+                opened = Some(open.topic_id);
+            }
+            SyncMessage::Open(_) | SyncMessage::Page(_) | SyncMessage::Receipt(_) => break,
+            message if message_topic_id(message) != opened => break,
+            SyncMessage::Data(data) if data.ops.len() > MAX_DATA_OPS => break,
+            SyncMessage::Data(data) => received.push(data),
+            _ => {}
+        }
+    }
+    received
+}
+
 pub(super) struct SyncSession {
     authenticated_peer_id: PeerId,
     remote_peer_id: Option<PeerId>,
@@ -53,6 +76,8 @@ pub(super) struct SyncSession {
     /// Bytes every message kept above may hold, never decreased.
     retained: usize,
     pub(super) charge: Option<Charge>,
+    /// What was admitted of the stream before its first message was handled.
+    pub(super) ahead: Ahead,
 }
 
 impl SyncSession {
@@ -70,6 +95,7 @@ impl SyncSession {
             summaries: BTreeMap::new(),
             retained: 0,
             charge: None,
+            ahead: Ahead::default(),
         }
     }
 
@@ -191,7 +217,7 @@ impl SyncSession {
                         self.summaries.insert(summary.topic_id, summary);
                         replies
                     }
-                    message => net.handle_message(message, self.remote_peer_id),
+                    message => net.handle_message(message, self.remote_peer_id, &self.ahead),
                 };
                 match replies {
                     Ok(responses) => {

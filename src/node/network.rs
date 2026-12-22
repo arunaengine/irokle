@@ -2,7 +2,7 @@
 //! The node's Iroh transport: the builder's settings and the node it attaches
 //! to an endpoint.
 
-use crate::node::{Irokle, IrokleBuilder, ReceiveOutcome, WriteConcern};
+use crate::node::{Ahead, Irokle, IrokleBuilder, ReceiveOutcome, WriteConcern};
 use crate::storage::Storage;
 use crate::sync::{SyncData, SyncEngine};
 use crate::{Ed25519Signer, Error, OpId, PeerId, Result, TopicEviction, TopicId};
@@ -288,14 +288,15 @@ impl<S: Storage> Irokle<S> {
         peer: PeerId,
         data: SyncData,
         genesis: Option<OpId>,
+        ahead: &Ahead,
     ) -> Result<ReceiveOutcome> {
         let Some(genesis) = genesis else {
-            return self.receive_sync_outcome(peer, data);
+            return self.receive_after(peer, data, ahead);
         };
         let mut node = self.clone();
         node.oplog = node.oplog.bound_genesis(data.topic_id, genesis);
         node.sync = node.sync.bound_genesis(data.topic_id, genesis);
-        node.receive_sync_outcome(peer, data)
+        node.receive_after(peer, data, ahead)
     }
 
     pub(crate) fn record_fingerprint(
