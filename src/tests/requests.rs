@@ -1333,7 +1333,7 @@ mod fjall {
         let dirs = std::sync::Mutex::new(Vec::new());
         assert_beyond_windows(|| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
             dirs.lock().unwrap().push(dir);
             storage
         });
@@ -1344,7 +1344,7 @@ mod fjall {
         for chunk in [1, 7, 128] {
             let directory = tempfile::tempdir().unwrap();
             assert_batch_views(
-                crate::storage::FjallStorage::open(directory.path()).unwrap(),
+                crate::storage::DatabaseStorage::open(directory.path()).unwrap(),
                 chunk,
             );
         }
@@ -1356,12 +1356,13 @@ mod fjall {
             let source_dir = tempfile::tempdir().unwrap();
             let reader_dir = tempfile::tempdir().unwrap();
             let source = joined_source(
-                crate::storage::FjallStorage::open(source_dir.path()).unwrap(),
+                crate::storage::DatabaseStorage::open(source_dir.path()).unwrap(),
                 width,
                 true,
             );
-            let reader =
-                Oplog::with_storage(crate::storage::FjallStorage::open(reader_dir.path()).unwrap());
+            let reader = Oplog::with_storage(
+                crate::storage::DatabaseStorage::open(reader_dir.path()).unwrap(),
+            );
             reader.receive_ops(vec![source.genesis.clone()]).unwrap();
             source
                 .engine
@@ -1389,7 +1390,7 @@ mod fjall {
         let dirs = std::sync::Mutex::new(Vec::new());
         assert_truncated_causal(|| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
             dirs.lock().unwrap().push(dir);
             storage
         });

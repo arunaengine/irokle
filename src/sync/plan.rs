@@ -1610,7 +1610,7 @@ mod tests {
     fn fjall_unknown_slices() {
         let directory = tempfile::tempdir().unwrap();
         wide_slices(
-            crate::storage::FjallStorage::open(directory.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(directory.path()).unwrap(),
             true,
         );
     }
@@ -1625,7 +1625,7 @@ mod tests {
     fn fjall_wide_slices() {
         let directory = tempfile::tempdir().unwrap();
         wide_slices(
-            crate::storage::FjallStorage::open(directory.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(directory.path()).unwrap(),
             false,
         );
     }

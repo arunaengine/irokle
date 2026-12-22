@@ -517,56 +517,56 @@ mod fjall {
     #[test]
     fn fjall_split_invitation() {
         let dir = tempfile::tempdir().unwrap();
-        split_invitation(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        split_invitation(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_byte_split() {
         let dir = tempfile::tempdir().unwrap();
-        byte_split(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        byte_split(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_large_stages() {
         let dir = tempfile::tempdir().unwrap();
-        large_stages(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        large_stages(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_reordered_segments() {
         let dir = tempfile::tempdir().unwrap();
-        reordered_segments(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        reordered_segments(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_source_mismatch() {
         let dir = tempfile::tempdir().unwrap();
-        source_mismatch(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        source_mismatch(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_revoked_invitation() {
         let dir = tempfile::tempdir().unwrap();
-        revoked_invitation(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        revoked_invitation(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_competing_genesis() {
         let dir = tempfile::tempdir().unwrap();
-        competing_genesis(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        competing_genesis(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_staging_quota() {
         let dir = tempfile::tempdir().unwrap();
-        staging_quota(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        staging_quota(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn fjall_staging_bytes() {
         let dir = tempfile::tempdir().unwrap();
         staging_bytes(
-            crate::storage::FjallStorage::open(dir.path())
+            crate::storage::DatabaseStorage::open(dir.path())
                 .unwrap()
                 .with_staging_limits(byte_limits()),
         );
@@ -577,7 +577,7 @@ mod fjall {
     #[test]
     fn reopen_promotion() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let open = || crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let (alice, topic_id, ops) = invited_history(192, 30, 1);
         let (invite, history) = ops.split_last().unwrap();
         {
@@ -611,6 +611,6 @@ mod fjall {
     #[test]
     fn fjall_replaced_branch() {
         let dir = tempfile::tempdir().unwrap();
-        replaced_branch(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        replaced_branch(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }

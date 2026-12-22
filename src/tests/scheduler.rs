@@ -675,7 +675,7 @@ async fn memory_expired_staging() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fjall_expired_staging() {
     let dir = tempfile::tempdir().unwrap();
-    assert_expired_staging(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+    assert_expired_staging(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
 }
 
 /// A claimed attempt is held while more attempts than a status remembers
@@ -912,8 +912,8 @@ async fn staging_server(
     peers: [PeerId; 2],
     limits: crate::storage::StagingLimits,
 ) -> (
-    Irokle<crate::storage::FjallStorage>,
-    Arc<IrohNet<crate::storage::FjallStorage>>,
+    Irokle<crate::storage::DatabaseStorage>,
+    Arc<IrohNet<crate::storage::DatabaseStorage>>,
 ) {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
         .secret_key(secret.clone())
@@ -922,7 +922,7 @@ async fn staging_server(
         .bind()
         .await
         .unwrap();
-    let storage = crate::storage::FjallStorage::open(path)
+    let storage = crate::storage::DatabaseStorage::open(path)
         .unwrap()
         .with_staging_limits(limits);
     let node = Irokle::builder()

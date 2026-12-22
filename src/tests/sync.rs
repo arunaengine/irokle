@@ -2116,7 +2116,7 @@ mod fjall {
         for (seed, damage) in [(111, Damage::Meta), (113, Damage::Op), (115, Damage::Both)] {
             let dir = tempfile::tempdir().unwrap();
             assert_repairs_hole(
-                crate_storage::FjallStorage::open(dir.path()).unwrap(),
+                crate_storage::DatabaseStorage::open(dir.path()).unwrap(),
                 seed,
                 damage,
             );
@@ -2126,13 +2126,13 @@ mod fjall {
     #[test]
     fn resolved_targets() {
         let dir = tempfile::tempdir().unwrap();
-        assert_resolved_targets(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        assert_resolved_targets(crate_storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn forwards_coalesce() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let counters = storage.clone();
         assert_forwards_coalesce(storage, move || counters.counters());
     }
@@ -2140,7 +2140,7 @@ mod fjall {
     #[test]
     fn outcome_states() {
         let dir = tempfile::tempdir().unwrap();
-        assert_outcome_states(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_outcome_states(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }
 

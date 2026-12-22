@@ -584,14 +584,14 @@ mod fjall {
     #[test]
     fn request_views() {
         let dir = tempfile::tempdir().unwrap();
-        assert_request_views(crate::FjallStorage::open(dir.path()).unwrap());
+        assert_request_views(crate::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn request_snapshot_holds() {
         let branch = branches(96);
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::DatabaseStorage::open(dir.path()).unwrap();
         Oplog::with_storage(storage.clone())
             .receive_ops(vec![branch.old.0.clone(), branch.old.1.clone()])
             .unwrap();
@@ -645,7 +645,7 @@ mod fjall {
     fn removal_excluded() {
         let dir = tempfile::tempdir().unwrap();
         assert_removal_excluded(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
             Isolation::Commits,
         );
     }
@@ -654,7 +654,7 @@ mod fjall {
     fn reset_excluded() {
         let dir = tempfile::tempdir().unwrap();
         assert_reset_excluded(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
             Isolation::Commits,
         );
     }
@@ -663,8 +663,8 @@ mod fjall {
     fn snapshot_counted() {
         let dir = tempfile::tempdir().unwrap();
         assert_snapshot_counted(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
-            crate::storage::FjallStorage::counters,
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::counters,
         );
     }
 
@@ -672,8 +672,8 @@ mod fjall {
     fn dependency_slices() {
         let directory = tempfile::tempdir().unwrap();
         bounded_dependencies(
-            crate::FjallStorage::open(directory.path()).unwrap(),
-            crate::FjallStorage::counters,
+            crate::DatabaseStorage::open(directory.path()).unwrap(),
+            crate::DatabaseStorage::counters,
         );
     }
 
@@ -681,8 +681,8 @@ mod fjall {
     fn read_admission() {
         let directory = tempfile::tempdir().unwrap();
         admission_first(
-            crate::FjallStorage::open(directory.path()).unwrap(),
-            crate::FjallStorage::counters,
+            crate::DatabaseStorage::open(directory.path()).unwrap(),
+            crate::DatabaseStorage::counters,
         );
     }
 }
@@ -808,7 +808,7 @@ mod iroh {
     async fn fjall_push_excluded() {
         let dir = tempfile::tempdir().unwrap();
         assert_push_excluded(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
             Isolation::Commits,
         )
         .await;

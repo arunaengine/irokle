@@ -340,23 +340,23 @@ mod fjall {
     #[test]
     fn reopened_capture_reused() {
         let directory = tempfile::tempdir().unwrap();
-        seed(crate::FjallStorage::open(directory.path()).unwrap());
+        seed(crate::DatabaseStorage::open(directory.path()).unwrap());
         capture_progress(
-            crate::FjallStorage::open(directory.path()).unwrap(),
-            crate::FjallStorage::counters,
+            crate::DatabaseStorage::open(directory.path()).unwrap(),
+            crate::DatabaseStorage::counters,
         );
     }
 
     #[test]
     fn fjall_reset_reauthorizes() {
         let directory = tempfile::tempdir().unwrap();
-        reset_reauthorizes(crate::FjallStorage::open(directory.path()).unwrap());
+        reset_reauthorizes(crate::DatabaseStorage::open(directory.path()).unwrap());
     }
 
     #[test]
     fn fjall_repair_completion() {
         let directory = tempfile::tempdir().unwrap();
-        repair_completion(crate::storage::FjallStorage::open(directory.path()).unwrap());
+        repair_completion(crate::storage::DatabaseStorage::open(directory.path()).unwrap());
     }
 }
 
@@ -409,6 +409,6 @@ mod iroh {
     #[test]
     fn fjall_held_admission() {
         let directory = tempfile::tempdir().unwrap();
-        held_admission(crate::FjallStorage::open(directory.path()).unwrap());
+        held_admission(crate::DatabaseStorage::open(directory.path()).unwrap());
     }
 }

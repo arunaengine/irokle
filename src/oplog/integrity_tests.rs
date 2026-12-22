@@ -573,33 +573,33 @@ mod fjall {
     #[test]
     fn steps_resume() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
-        assert_steps_resume(storage, crate::storage::FjallStorage::counters);
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
+        assert_steps_resume(storage, crate::storage::DatabaseStorage::counters);
     }
 
     #[test]
     fn wide_resumes() {
         let dir = tempfile::tempdir().unwrap();
-        assert_wide_resumes(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_wide_resumes(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn pending_counts() {
         let dir = tempfile::tempdir().unwrap();
-        assert_pending_counts(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_pending_counts(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn appends_continue() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
-        assert_appends_continue(storage, crate::storage::FjallStorage::counters);
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
+        assert_appends_continue(storage, crate::storage::DatabaseStorage::counters);
     }
 
     #[test]
     fn reset_restarts() {
         let dir = tempfile::tempdir().unwrap();
-        assert_reset_restarts(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_reset_restarts(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     /// The saved place of `topic_id`'s scan, which no step may hold now.
@@ -620,7 +620,7 @@ mod fjall {
     #[test]
     fn panic_releases_claim() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let (log, topic_id, _) = seeded(&storage, 40, 41);
         log.set_step_reads(8);
         assert!(matches!(ask(&log, &topic_id), Integrity::Scanning(_)));
@@ -641,7 +641,7 @@ mod fjall {
         }));
         assert!(panicked.is_err());
         assert_eq!(saved(&log, &topic_id), place);
-        let counters = crate::storage::FjallStorage::counters;
+        let counters = crate::storage::DatabaseStorage::counters;
         assert_eq!(finish(&log, &topic_id, counters).0, Integrity::Whole);
     }
 
@@ -652,7 +652,7 @@ mod fjall {
         use crate::tests::support::{Gate, GatePoint, StaleReadStorage};
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            StaleReadStorage::new(crate::storage::FjallStorage::open(dir.path()).unwrap());
+            StaleReadStorage::new(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
         let (log, topic_id, ops) = seeded(&storage, 40, 41);
         log.set_step_reads(8);
         let first = ops.iter().map(|op| op.id).min().unwrap();
@@ -687,14 +687,14 @@ mod fjall {
     fn reopen_scans_again() {
         let dir = tempfile::tempdir().unwrap();
         let (topic_id, ops) = {
-            let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
             let (log, topic_id, ops) = seeded(&storage, 40, 41);
             damage_op(&storage, &ops[10].id, Damage::Op);
             log.set_step_reads(8);
             assert!(matches!(ask(&log, &topic_id), Integrity::Scanning(_)));
             (topic_id, ops)
         };
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let log = Oplog::with_storage(storage);
         let generation = ops[10].signed.body.generation;
         let expected = Holes::from([(ops[10].id, Some(generation))]);
@@ -705,14 +705,14 @@ mod fjall {
     #[test]
     fn body_repaired() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         assert_repair_visible(storage, Damage::Op);
     }
 
     #[test]
     fn meta_repaired() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         assert_repair_visible(storage, Damage::Meta);
     }
 
@@ -723,7 +723,7 @@ mod fjall {
         use crate::tests::support::{Gate, GatePoint, StaleReadStorage};
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            StaleReadStorage::new(crate::storage::FjallStorage::open(dir.path()).unwrap());
+            StaleReadStorage::new(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
         let (log, topic_id, ops) = seeded(&storage, 40, 41);
         // A chain op whose dependent sorts after it, so a scan meets it first.
         let index = (1..40).find(|&i| ops[i].id < ops[i + 1].id).unwrap();

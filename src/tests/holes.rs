@@ -226,27 +226,27 @@ mod fjall {
     #[test]
     fn holes_admit() {
         let dir = tempfile::tempdir().unwrap();
-        assert_holes_admit(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_holes_admit(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn holes_reused() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
-        assert_holes_reused(storage, crate::storage::FjallStorage::counters);
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
+        assert_holes_reused(storage, crate::storage::DatabaseStorage::counters);
     }
 
     #[test]
     fn warm_cheap() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
-        assert_warm_cheap(storage, crate::storage::FjallStorage::counters);
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
+        assert_warm_cheap(storage, crate::storage::DatabaseStorage::counters);
     }
 
     #[test]
     fn evidence_heals() {
         let dir = tempfile::tempdir().unwrap();
-        assert_evidence_heals(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_evidence_heals(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }
 

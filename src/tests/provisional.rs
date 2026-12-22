@@ -109,7 +109,7 @@ fn memory_activation() {
 #[test]
 fn fjall_activation() {
     let dir = tempfile::tempdir().unwrap();
-    assert_activation(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    assert_activation(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// Activation refuses an ended session and a topic that is already active, and
@@ -170,7 +170,7 @@ fn memory_activation_refused() {
 #[test]
 fn fjall_activation_refused() {
     let dir = tempfile::tempdir().unwrap();
-    assert_activation_refused(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    assert_activation_refused(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// Namespace counts and bytes are refused with a typed capacity error, and a
@@ -233,7 +233,7 @@ fn memory_namespace_limits() {
 fn fjall_namespace_limits() {
     let dir = tempfile::tempdir().unwrap();
     assert_namespace_limits(
-        crate::storage::FjallStorage::open(dir.path())
+        crate::storage::DatabaseStorage::open(dir.path())
             .unwrap()
             .with_staging_limits(tight_limits()),
     );
@@ -248,7 +248,7 @@ fn fjall_activation_resumes() {
     let reader = node(131).peer_id();
     let (source, topic_id, ops) = invited_ops(130, reader, 5000);
     let (provisional, early, state) = {
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let provisional = storage
             .open_provisional(source.peer_id(), topic_id, ops[0].id, now())
             .unwrap();
@@ -257,7 +257,7 @@ fn fjall_activation_resumes() {
         storage.interrupt_activation(&provisional);
         (provisional, early, state)
     };
-    let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+    let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
     assert!(storage.topic_state(&topic_id).unwrap().is_none());
     assert!(storage.list_topics().unwrap().is_empty());
     // Copies already sit in the active records, hidden from every read, and

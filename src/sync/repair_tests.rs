@@ -178,7 +178,7 @@ fn memory_repair_slices() {
 #[test]
 fn fjall_repair_slices() {
     let directory = tempfile::tempdir().unwrap();
-    repair_slices(crate::storage::FjallStorage::open(directory.path()).unwrap());
+    repair_slices(crate::storage::DatabaseStorage::open(directory.path()).unwrap());
 }
 
 fn missing_barrier<S: Corrupt>(storage: S) {
@@ -260,7 +260,7 @@ fn memory_missing_barrier() {
 #[test]
 fn fjall_missing_barrier() {
     let directory = tempfile::tempdir().unwrap();
-    missing_barrier(crate::storage::FjallStorage::open(directory.path()).unwrap());
+    missing_barrier(crate::storage::DatabaseStorage::open(directory.path()).unwrap());
 }
 
 #[test]

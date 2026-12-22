@@ -678,13 +678,13 @@ mod fjall {
     #[test]
     fn concurrent_fragments() {
         let dir = tempfile::tempdir().unwrap();
-        assert_concurrent_fragments(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_concurrent_fragments(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn activation_retried() {
         let dir = tempfile::tempdir().unwrap();
-        assert_activation_retried(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_activation_retried(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     /// A reopen after the final staging commit but before its activation activates
@@ -697,7 +697,7 @@ mod fjall {
         let (topic_id, ops) = late_invite(&source, reader_peer, 30);
         {
             let storage =
-                StaleReadStorage::new(crate::storage::FjallStorage::open(dir.path()).unwrap());
+                StaleReadStorage::new(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
             storage
                 .failed_activations
                 .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -714,7 +714,7 @@ mod fjall {
             assert!(storage.topic_state(&topic_id).unwrap().is_none());
             assert_eq!(storage.provisional_topics().unwrap().len(), 1);
         }
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let reader = reader_node(storage.clone(), 145);
         assert!(storage.topic_state(&topic_id).unwrap().is_some());
         assert!(storage.provisional_topics().unwrap().is_empty());
@@ -725,7 +725,7 @@ mod fjall {
         reader.open_topic::<Note>(topic_id).unwrap();
     }
 
-    impl Limited for crate::storage::FjallStorage {
+    impl Limited for crate::storage::DatabaseStorage {
         fn with_limits(self, limits: crate::storage::StagingLimits) -> Self {
             self.with_staging_limits(limits)
         }
@@ -734,25 +734,25 @@ mod fjall {
     #[test]
     fn reclaim_behind() {
         let dir = tempfile::tempdir().unwrap();
-        assert_reclaim_behind(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_reclaim_behind(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn activation_keeps() {
         let dir = tempfile::tempdir().unwrap();
-        assert_activation_keeps(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_activation_keeps(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn sources_keep() {
         let dir = tempfile::tempdir().unwrap();
-        assert_sources_keep(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_sources_keep(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn pool_waits() {
         let dir = tempfile::tempdir().unwrap();
-        assert_pool_waits(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_pool_waits(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     /// An activation stops after its copies, as a crash there would. The reopen
@@ -763,7 +763,7 @@ mod fjall {
         let reader_peer = Ed25519Signer::from_bytes(&[186; 32]).peer_id();
         let case = pending_invite(reader_peer, 184);
         {
-            let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
             let reader = reader_node(storage.clone(), 186);
             let ops = vec![case.genesis.clone(), case.second.clone()];
             staged(case.send(&reader, ops).unwrap());
@@ -776,7 +776,7 @@ mod fjall {
             storage.interrupt_activation(&provisional);
             assert!(storage.topic_state(&case.topic_id).unwrap().is_none());
         }
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let reader = reader_node(storage.clone(), 186);
         assert!(storage.topic_state(&case.topic_id).unwrap().is_some());
         assert!(storage.provisional_topics().unwrap().is_empty());
@@ -786,19 +786,19 @@ mod fjall {
     #[test]
     fn repeats_fit() {
         let dir = tempfile::tempdir().unwrap();
-        assert_repeats_fit(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_repeats_fit(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn replay_fits() {
         let dir = tempfile::tempdir().unwrap();
-        assert_replay_fits(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_replay_fits(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn direct_genesis() {
         let dir = tempfile::tempdir().unwrap();
-        assert_direct_genesis(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_direct_genesis(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
@@ -806,9 +806,9 @@ mod fjall {
     fn invite_caps() {
         let dir = tempfile::tempdir().unwrap();
         assert_invite_caps(
-            crate::storage::FjallStorage::open_with_persist_mode(
+            crate::storage::DatabaseStorage::open_durability(
                 dir.path(),
-                ::fjall::PersistMode::Buffer,
+                commonstorage::Durability::Buffer,
             )
             .unwrap(),
         );
@@ -985,13 +985,13 @@ mod iroh {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fjall_replaced_pull() {
         let dir = tempfile::tempdir().unwrap();
-        assert_replaced_pull(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+        assert_replaced_pull(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
     }
 
     #[cfg(feature = "fjall")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fjall_pull_activates() {
         let dir = tempfile::tempdir().unwrap();
-        assert_pull_activates(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+        assert_pull_activates(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
     }
 }

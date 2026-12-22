@@ -724,7 +724,7 @@ mod fjall {
     fn ack_keeps() {
         let dir = tempfile::tempdir().unwrap();
         assert_ack_keeps(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
             Isolation::Commits,
         );
     }
@@ -732,20 +732,20 @@ mod fjall {
     #[test]
     fn epoch_advances() {
         let dir = tempfile::tempdir().unwrap();
-        assert_epoch_advances(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_epoch_advances(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn clear_keeps() {
         let dir = tempfile::tempdir().unwrap();
-        assert_clear_keeps(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_clear_keeps(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn reset_pauses() {
         let dir = tempfile::tempdir().unwrap();
         assert_reset_pauses(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
             Isolation::Commits,
             |storage| {
                 let (ops, bytes, _, _) = storage.pending_usage(&PeerId::from_bytes([0; 32]));
@@ -834,6 +834,6 @@ mod iroh {
     #[test]
     fn fjall_bound_admission() {
         let directory = tempfile::tempdir().unwrap();
-        assert_bound_admission(crate::storage::FjallStorage::open(directory.path()).unwrap());
+        assert_bound_admission(crate::storage::DatabaseStorage::open(directory.path()).unwrap());
     }
 }

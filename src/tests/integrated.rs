@@ -70,7 +70,7 @@ fn fjall_expiry_frees() {
     let dirs = std::sync::Mutex::new(Vec::new());
     assert_expiry_frees(|limits| {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path())
+        let storage = crate::storage::DatabaseStorage::open(dir.path())
             .unwrap()
             .with_staging_limits(limits);
         dirs.lock().unwrap().push(dir);
@@ -82,7 +82,7 @@ fn fjall_expiry_frees() {
 mod fjall {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::storage::{AdmissionEffects, FjallStorage, Hook};
+    use crate::storage::{AdmissionEffects, DatabaseStorage, Hook};
     use crate::tests::integrated::*;
     use crate::tests::ownership::fjall::{assert_hidden, pause_at, staged};
     use crate::tests::ownership::{contents, listed, stage};
@@ -96,7 +96,7 @@ mod fjall {
         let (new_source, new_topic, new_ops) = history(173, 30, 64);
         let (busy_source, busy_topic, busy_ops) = history(174, 30, 64);
         let limit = bytes(&new_ops[..20]) + bytes(&busy_ops[..20]);
-        let storage = FjallStorage::open(dir.path())
+        let storage = DatabaseStorage::open(dir.path())
             .unwrap()
             .with_staging_limits(StagingLimits {
                 total_bytes: limit,
@@ -134,7 +134,7 @@ mod fjall {
         assert_eq!(total, limit);
         assert_bytes_exact(&storage);
         drop((storage, retained));
-        let reopened = FjallStorage::open(dir.path()).unwrap();
+        let reopened = DatabaseStorage::open(dir.path()).unwrap();
         assert_eq!(contents(&reopened, &new), before);
         assert_eq!(
             listed(&reopened, &busy).unwrap().bytes,
@@ -149,7 +149,7 @@ mod fjall {
     #[test]
     fn activations_beside_reader() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let other = storage.clone();
         let (source, topic_id, ops) = history(175, 30, 8);
         let actor = actor_id_for(topic_id, source.peer_id());
@@ -223,7 +223,7 @@ mod fjall {
             .op_id;
         let appended = source.storage().get_op(&appended).unwrap().unwrap();
         admit(&other, source.peer_id(), &[appended]).unwrap();
-        let view = |storage: &FjallStorage| {
+        let view = |storage: &DatabaseStorage| {
             (
                 storage.topic_view(&topic_id, None).unwrap(),
                 storage.list_op_ids(&topic_id).unwrap(),
@@ -239,7 +239,7 @@ mod fjall {
         assert_eq!(view(&other), before);
 
         drop((storage, other, retained));
-        let reopened = FjallStorage::open(dir.path()).unwrap();
+        let reopened = DatabaseStorage::open(dir.path()).unwrap();
         assert_eq!(view(&reopened), before);
         let (fresh_source, fresh_topic, fresh_ops) = history(176, 2, 8);
         let (fresh, _) = staged(&reopened, fresh_source.peer_id(), fresh_topic, &fresh_ops);

@@ -475,7 +475,7 @@ fn memory_rejects_impossible() {
 #[test]
 fn fjall_rejects_impossible() {
     let dir = tempfile::tempdir().unwrap();
-    assert_rejects_impossible(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    assert_rejects_impossible(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// Signer that counts the signatures it makes.

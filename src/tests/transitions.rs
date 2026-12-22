@@ -524,8 +524,8 @@ async fn fjall_append_boundaries() {
         let source = tempfile::tempdir().unwrap();
         let receiver = tempfile::tempdir().unwrap();
         append_case(
-            crate::storage::FjallStorage::open(source.path()).unwrap(),
-            crate::storage::FjallStorage::open(receiver.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(source.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(receiver.path()).unwrap(),
             boundary,
         )
         .await;
@@ -546,8 +546,8 @@ async fn fjall_boundaries() {
         let source = tempfile::tempdir().unwrap();
         let receiver = tempfile::tempdir().unwrap();
         transition(
-            crate::storage::FjallStorage::open(source.path()).unwrap(),
-            crate::storage::FjallStorage::open(receiver.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(source.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(receiver.path()).unwrap(),
             boundary,
             0,
         )
@@ -575,8 +575,8 @@ async fn fjall_faults() {
         let source = tempfile::tempdir().unwrap();
         let receiver = tempfile::tempdir().unwrap();
         transition(
-            crate::storage::FjallStorage::open(source.path()).unwrap(),
-            crate::storage::FjallStorage::open(receiver.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(source.path()).unwrap(),
+            crate::storage::DatabaseStorage::open(receiver.path()).unwrap(),
             "request",
             faults,
         )
