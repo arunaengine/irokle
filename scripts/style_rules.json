@@ -46,11 +46,12 @@
     {
       "path": "src/storage/database",
       "members": [
+        "group.rs",
         "pending.rs",
         "provisional.rs",
         "store.rs"
       ],
-      "reason": "The three backend implementation files form the grouped database domain.",
+      "reason": "The four backend implementation files form the grouped database domain.",
       "source": "STYLE.md section 1 and assignment section 6"
     },
     {
