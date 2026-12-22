@@ -1,6 +1,8 @@
 #[cfg(feature = "iroh")]
 mod acceptance;
 mod ack;
+#[cfg(feature = "iroh")]
+mod ahead;
 mod batches;
 #[cfg(all(feature = "fjall", feature = "iroh"))]
 mod bench;
