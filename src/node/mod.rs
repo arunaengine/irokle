@@ -1146,17 +1146,10 @@ impl<S: Storage> Irokle<S> {
     }
 }
 
-#[cfg(feature = "fjall")]
-impl Irokle<crate::FjallStorage> {
-    pub fn open_fjall(path: impl AsRef<std::path::Path>, config: NodeConfig) -> Result<Self> {
-        Irokle::with_storage(crate::FjallStorage::open(path)?, config)
-    }
-
-    pub fn open_fjall_database(
-        db: fjall::OptimisticTxDatabase,
-        config: NodeConfig,
-    ) -> Result<Self> {
-        Irokle::with_storage(crate::FjallStorage::from_database(db)?, config)
+#[cfg(feature = "database")]
+impl Irokle<crate::DatabaseStorage> {
+    pub fn open_database(db: commonstorage::Database, config: NodeConfig) -> Result<Self> {
+        Irokle::with_storage(crate::DatabaseStorage::from_database(db)?, config)
     }
 }
 

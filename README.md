@@ -9,7 +9,7 @@ Irokle is a signed Merkle-DAG operation log for invite-only topics. Application 
 - Invite-only membership: topic access follows the signed member set.
 - Bounded sync: peers exchange paged causal data within explicit limits.
 - Bounded fanout: replication targets are capped per topic.
-- Storage choices: memory is available by default, with Fjall behind the `fjall` feature.
+- Storage choices: memory is available by default, with the Fjall database behind the `fjall` feature.
 - Iroh integration: the `iroh` feature provides peer-to-peer transport and background resync.
 - Observability: applications can inspect peer state, attempts, failures, and pending work.
 
@@ -164,11 +164,11 @@ Each peer status reports its state, pending obligations, attempt counters, times
 
 ## Storage And Recovery
 
-`MemoryStorage` is available without feature flags. Enable `fjall` for durable storage. Custom backends implement the `Storage` contract and must preserve the atomic read and write boundaries documented by each method.
+`MemoryStorage` is available without feature flags. Enable `fjall` for durable storage. `DatabaseStorage` runs on any database of the `commonstorage` crate, and `IrokleBuilder::with_database_path` selects one by its `DatabaseKind`. Custom backends implement the `Storage` contract and must preserve the atomic read and write boundaries documented by each method.
 
-Durable Iroh nodes must reopen the same Fjall path and reuse the same Iroh secret key. The key defines the node's peer identity, so applications should store it through their normal secret-management system and back it up with the database. Never run two stores with one key: restoring an old backup next to a live store forks the writer's actor chain.
+Durable Iroh nodes must reopen the same database path and reuse the same Iroh secret key. The key defines the node's peer identity, so applications should store it through their normal secret-management system and back it up with the database. Never run two stores with one key: restoring an old backup next to a live store forks the writer's actor chain.
 
-`FjallStorage::open` persists every commit with `SyncAll`. With `PersistMode::Buffer`, an acknowledgement can precede durability until the application calls `persist`. An uncertain commit returns `Error::ReopenRequired`, and the application must reopen the store before writing again. A schema 1 store is upgraded in bounded steps when it is opened, and an interrupted upgrade continues on the next open.
+`DatabaseStorage::open` persists every commit with `SyncAll`. With `Durability::Buffer`, an acknowledgement can precede durability until the application calls `persist`. An uncertain commit returns `Error::ReopenRequired`, and the application must reopen the store before writing again. A schema 1 store is upgraded in bounded steps when it is opened, and an interrupted upgrade continues on the next open.
 
 `Irokle::recheck_topics` and the integrity scan check that every stored record and dependency is present. They do not decode and rehash every signed payload, so they are not a cryptographic scrub of a backup.
 

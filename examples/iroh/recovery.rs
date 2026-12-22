@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Reopen an Iroh-backed node from Fjall storage using the same Iroh key.
+//! Reopen an Iroh-backed node from its database using the same Iroh key.
 
+use commonstorage::DatabaseKind;
 use irokle::history::HistoryOrder;
 use irokle::{Irokle, TopicConfig};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         let node = Irokle::builder()
             .with_net(endpoint)
-            .with_fjall_path(&path)?
+            .with_database_path(DatabaseKind::default(), &path)?
             .build()?;
         let topic = node.create_topic::<Note>(TopicConfig::default())?;
         topic.publish(Note {
@@ -35,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let recovered = Irokle::builder()
         .with_net(endpoint)
-        .with_fjall_path(&path)?
+        .with_database_path(DatabaseKind::default(), &path)?
         .build()?;
 
     println!("recovered topics: {}", recovered.list_topics()?.len());

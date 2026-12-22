@@ -30,7 +30,7 @@ CI also runs the Iroh network tests in Linux network namespaces. They need `ipro
 cargo test --locked --features iroh --test iroh_patchbay_sync -- --nocapture --test-threads=1
 ```
 
-Changes to the wire format must change `irokle::sync::SYNC_PROTOCOL`, which is also the Iroh ALPN. Changes to the Fjall layout must raise the schema version and add a migration that rechecks the version inside its transaction.
+Changes to the wire format must change `irokle::sync::SYNC_PROTOCOL`, which is also the Iroh ALPN. Changes to the stored layout must raise the schema version and add a migration that rechecks the version inside its transaction.
 
 ### Workflow
 

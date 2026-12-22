@@ -70,43 +70,35 @@ impl<S: Storage> IrokleBuilder<S> {
         self
     }
 
-    #[cfg(feature = "fjall")]
-    pub fn with_fjall_path(
+    #[cfg(feature = "database")]
+    /// Open or create the database of `kind` in the folder `path`, with every commit synced.
+    pub fn with_database_path(
         self,
+        kind: commonstorage::DatabaseKind,
         path: impl AsRef<std::path::Path>,
-    ) -> Result<IrokleBuilder<crate::FjallStorage>> {
-        self.with_fjall_path_and_persist_mode(path, fjall::PersistMode::SyncAll)
+    ) -> Result<IrokleBuilder<crate::DatabaseStorage>> {
+        let options = commonstorage::OpenOptions::new();
+        self.with_database(commonstorage::Database::open(kind, path, options)?)
     }
 
-    #[cfg(feature = "fjall")]
-    /// Use Fjall storage with an explicit transaction persist mode.
+    #[cfg(feature = "database")]
+    pub fn with_database(
+        self,
+        db: commonstorage::Database,
+    ) -> Result<IrokleBuilder<crate::DatabaseStorage>> {
+        self.with_database_durability(db, commonstorage::Durability::SyncAll)
+    }
+
+    #[cfg(feature = "database")]
+    /// Use an existing database with an explicit transaction durability.
     ///
-    /// `with_fjall_path` uses `SyncAll`; `Buffer` lets the caller set the durability boundary.
-    pub fn with_fjall_path_and_persist_mode(
+    /// `with_database` uses `SyncAll`; `Buffer` lets the caller set the durability boundary.
+    pub fn with_database_durability(
         self,
-        path: impl AsRef<std::path::Path>,
-        persist_mode: fjall::PersistMode,
-    ) -> Result<IrokleBuilder<crate::FjallStorage>> {
-        let storage = crate::FjallStorage::open_with_persist_mode(path, persist_mode)?;
-        Ok(self.with_storage(storage))
-    }
-
-    #[cfg(feature = "fjall")]
-    pub fn with_fjall_database(
-        self,
-        db: fjall::OptimisticTxDatabase,
-    ) -> Result<IrokleBuilder<crate::FjallStorage>> {
-        self.with_fjall_database_and_persist_mode(db, fjall::PersistMode::SyncAll)
-    }
-
-    #[cfg(feature = "fjall")]
-    /// Use an existing Fjall database with an explicit transaction persist mode.
-    pub fn with_fjall_database_and_persist_mode(
-        self,
-        db: fjall::OptimisticTxDatabase,
-        persist_mode: fjall::PersistMode,
-    ) -> Result<IrokleBuilder<crate::FjallStorage>> {
-        let storage = crate::FjallStorage::from_database_with_persist_mode(db, persist_mode)?;
+        db: commonstorage::Database,
+        durability: commonstorage::Durability,
+    ) -> Result<IrokleBuilder<crate::DatabaseStorage>> {
+        let storage = crate::DatabaseStorage::from_database_durability(db, durability)?;
         Ok(self.with_storage(storage))
     }
 
