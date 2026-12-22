@@ -15,6 +15,7 @@ use crate::{
 };
 
 use crate::storage::MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS;
+use crate::storage::database::group::CommitGroup;
 use crate::storage::database::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
 use crate::storage::pressure::{Pressure, Transaction};
 use crate::storage::{
@@ -40,6 +41,8 @@ pub struct DatabaseStorage {
     pub(super) namespace: Option<Fence>,
     /// Clock nodes loaded or stored recently, shared with every view.
     clocks: std::sync::Arc<crate::clock::store::ClockCache>,
+    /// Admissions that wait for the disk at the same time, shared with every clone.
+    group: std::sync::Arc<CommitGroup<Vec<AdmittedBatch>>>,
     /// Pauses, failures and commit races a test injects; empty outside tests.
     hooks: TestHooks,
 }
@@ -63,6 +66,10 @@ pub(crate) enum Hook {
     ReleaseSlot,
     /// Before a namespace view's write commits.
     NamespaceCommit,
+    /// Before an admission commits, for its caller alone or for all that wait with it.
+    AdmissionCommit,
+    /// After that commit, before any caller learns of it.
+    AdmissionCommitted,
 }
 
 #[cfg(test)]
@@ -285,6 +292,7 @@ impl DatabaseStorage {
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            group: Default::default(),
             hooks: TestHooks::default(),
         };
         storage.ensure_schema_version()?;
@@ -308,6 +316,7 @@ impl DatabaseStorage {
             limits: self.limits,
             namespace: Some(fence),
             clocks: std::sync::Arc::clone(&self.clocks),
+            group: Default::default(),
             hooks: self.hooks.view(),
         }
     }
@@ -662,6 +671,7 @@ impl DatabaseStorage {
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            group: Default::default(),
             hooks: TestHooks::default(),
         };
         storage.upgrade_schema(steps)
@@ -766,6 +776,12 @@ impl DatabaseStorage {
             true => Ok(result),
             false => Err(Error::AdmissionConflict),
         }
+    }
+
+    /// Admissions that wait for another one's commit now.
+    #[cfg(test)]
+    pub(crate) fn waiting_admissions(&self) -> usize {
+        self.group.waiting()
     }
 
     /// Make every later single-attempt transaction that reads `topic_id`'s
@@ -944,6 +960,73 @@ impl DatabaseStorage {
         let mut out = [0_u8; OpId::LEN];
         out.copy_from_slice(bytes);
         Ok(OpId::from_bytes(out))
+    }
+
+    /// Admits the batches of one caller, all or none, in one commit with the callers that wait
+    /// for the disk at the same time. Each caller returns only after that commit is on disk.
+    fn admit_grouped(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        let mut bytes = 0;
+        for (op, _) in batches.iter().flat_map(|batch| &batch.entries) {
+            bytes += pending_op_bytes(op)? as u64;
+        }
+        self.group
+            .run(batches, bytes, |members| self.answer_members(members))
+    }
+
+    /// Commits `members` together and answers each in order. A member that cannot join leaves
+    /// the others their commit, and only an unknown outcome is an answer for all of them.
+    fn answer_members(&self, members: &[Vec<AdmittedBatch>]) -> Vec<Result<()>> {
+        let mut answers = BTreeMap::new();
+        let mut alone = Vec::new();
+        let mut conflicted = false;
+        let mut joined = members.iter().enumerate().collect::<Vec<_>>();
+        while joined.len() > 1 {
+            match self.admit_members(&joined) {
+                Ok(()) => answers.extend(joined.drain(..).map(|(index, _)| (index, Ok(())))),
+                // The others may hold the reservation this one is missing.
+                Err((Some(index), Error::StoragePressure(_) | Error::StorageBuffer { .. })) => {
+                    alone.extend(joined.extract_if(.., |(member, _)| *member == index));
+                }
+                Err((Some(index), error)) => {
+                    joined.retain(|(member, _)| *member != index);
+                    answers.insert(index, Err(error));
+                }
+                Err((None, error @ Error::ReopenRequired(_))) => {
+                    let shared = std::sync::Arc::new(error);
+                    let answer = |(index, _)| (index, Err(Error::Shared(shared.clone())));
+                    answers.extend(joined.drain(..).map(answer));
+                }
+                // On a new snapshot the member that lost its topic fails its own check.
+                Err((None, Error::AdmissionConflict)) if !conflicted => conflicted = true,
+                Err((None, _)) => alone.append(&mut joined),
+            }
+        }
+        for (index, batches) in alone.into_iter().chain(joined) {
+            let answer = self.admit_members(&[(index, batches)]);
+            answers.insert(index, answer.map_err(|(_, error)| error));
+        }
+        answers.into_values().collect()
+    }
+
+    /// Admits `members` in one transaction or none of them. An error names the member it came
+    /// from, or nobody if starting or committing the transaction failed.
+    fn admit_members(
+        &self,
+        members: &[(usize, &Vec<AdmittedBatch>)],
+    ) -> Result<(), (Option<usize>, Error)> {
+        let mut failed = None;
+        let admitted = self.transaction_once(|tx| {
+            for (index, batches) in members {
+                for batch in *batches {
+                    self.tx_admit_batch(tx, batch)
+                        .inspect_err(|_| failed = Some(*index))?;
+                }
+            }
+            self.hook(Hook::AdmissionCommit)
+        });
+        admitted
+            .and_then(|()| self.hook(Hook::AdmissionCommitted))
+            .map_err(|error| (failed, error))
     }
 
     fn tx_admit_batch(&self, tx: &mut Transaction, batch: &AdmittedBatch) -> Result<()> {
@@ -1564,19 +1647,26 @@ impl Storage for DatabaseStorage {
         })
     }
     fn put_admitted_batch(&self, batch: AdmittedBatch) -> Result<()> {
+        if self.shares_syncs() {
+            return self.admit_grouped(vec![batch]);
+        }
         self.transaction_once(|tx| self.tx_admit_batch(tx, &batch))
     }
     fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
         if batches.is_empty() {
             return Ok(());
         }
-        self.transaction_once(|tx| {
-            let mut batches = batches.iter();
-            batches.try_for_each(|batch| self.tx_admit_batch(tx, batch))
-        })
+        if self.shares_syncs() {
+            return self.admit_grouped(batches);
+        }
+        self.admit_members(&[(0, &batches)])
+            .map_err(|(_, error)| error)
     }
+    /// A namespace view commits alone, since its fence belongs to one session.
     fn shares_syncs(&self) -> bool {
-        self.durability != Durability::Buffer && !self.db.strengths().cheap_syncs
+        self.namespace.is_none()
+            && self.durability != Durability::Buffer
+            && !self.db.strengths().cheap_syncs
     }
 
     fn reset_topic_and_admit(

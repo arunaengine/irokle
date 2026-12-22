@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod group;
 mod pending;
 mod provisional;
 mod store;
