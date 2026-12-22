@@ -26,10 +26,10 @@ struct Busy {
     waiting: usize,
 }
 
-/// The turn of one admission, given back when dropped.
+/// The turns of one admission, given back together when dropped.
 pub(super) struct AdmissionTurn<'a> {
     turns: &'a AdmissionTurns,
-    topic_id: TopicId,
+    topics: Vec<TopicId>,
 }
 
 impl Default for AdmissionTurns {
@@ -49,29 +49,42 @@ impl AdmissionTurns {
 
     /// Waits for the topic's turn; a wait past the patience fails with `AdmissionConflict`.
     pub(super) fn take(&self, topic_id: TopicId) -> Result<AdmissionTurn<'_>> {
+        self.take_all([topic_id].into())
+    }
+
+    /// Waits for the turns of all `topics` within one patience, and keeps none if it fails.
+    /// Every caller takes them in id order and holds no other turn, so no two callers wait
+    /// for each other.
+    pub(super) fn take_all(&self, topics: BTreeSet<TopicId>) -> Result<AdmissionTurn<'_>> {
         let deadline = Instant::now() + self.patience;
-        let mut busy = self.state.lock().map_err(poisoned)?;
-        while busy.topics.contains(&topic_id) {
-            let Some(left) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-            else {
-                tracing::warn!(
-                    %topic_id,
-                    waited_ms = self.patience.as_millis() as u64,
-                    "admission gave up waiting for its topic turn"
-                );
-                return Err(Error::AdmissionConflict);
-            };
-            busy.waiting += 1;
-            busy = self.freed.wait_timeout(busy, left).map_err(poisoned)?.0;
-            busy.waiting -= 1;
-        }
-        busy.topics.insert(topic_id);
-        Ok(AdmissionTurn {
+        let mut turn = AdmissionTurn {
             turns: self,
-            topic_id,
-        })
+            topics: Vec::with_capacity(topics.len()),
+        };
+        let mut busy = self.state.lock().map_err(poisoned)?;
+        for topic_id in topics {
+            while busy.topics.contains(&topic_id) {
+                let Some(left) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                else {
+                    tracing::warn!(
+                        %topic_id,
+                        waited_ms = self.patience.as_millis() as u64,
+                        "admission gave up waiting for its topic turn"
+                    );
+                    // Dropping the turns taken so far locks the state again.
+                    drop(busy);
+                    return Err(Error::AdmissionConflict);
+                };
+                busy.waiting += 1;
+                busy = self.freed.wait_timeout(busy, left).map_err(poisoned)?.0;
+                busy.waiting -= 1;
+            }
+            busy.topics.insert(topic_id);
+            turn.topics.push(topic_id);
+        }
+        Ok(turn)
     }
 
     /// Admissions waiting for a turn now.
@@ -92,7 +105,9 @@ impl Drop for AdmissionTurn<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        busy.topics.remove(&self.topic_id);
+        for topic_id in &self.topics {
+            busy.topics.remove(topic_id);
+        }
         drop(busy);
         self.turns.freed.notify_all();
     }
@@ -143,5 +158,25 @@ mod tests {
         assert!(turns.state.lock().unwrap().topics.contains(&topic));
         drop(held);
         assert!(turns.take(topic).is_ok());
+    }
+
+    /// Several turns are one unit: a busy topic keeps them all from the caller, and the
+    /// ones it had already taken are free again.
+    #[test]
+    fn failed_wait_frees() {
+        let turns = AdmissionTurns::with_patience(Duration::from_millis(10));
+        let mut topics = [TopicId::hash(b"turns-first"), TopicId::hash(b"turns-last")];
+        topics.sort();
+        let held = turns.take(topics[1]).unwrap();
+        assert!(matches!(
+            turns.take_all(topics.into()),
+            Err(Error::AdmissionConflict)
+        ));
+        assert!(turns.take(topics[0]).is_ok());
+        drop(held);
+        let all = turns.take_all(topics.into()).unwrap();
+        assert_eq!(turns.state.lock().unwrap().topics, topics.into());
+        drop(all);
+        assert!(turns.state.lock().unwrap().topics.is_empty());
     }
 }

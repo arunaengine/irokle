@@ -16,6 +16,15 @@ use crate::oplog::{
     AdmittedBatch, BatchOverlay, MAX_ADMISSION_RETRIES, OpAdmission, Oplog, conflict_pause,
 };
 
+/// An event for [`Oplog::create_events`], appended only while its topic's genesis is `genesis`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundEvent {
+    pub topic_id: TopicId,
+    pub actor_id: ActorId,
+    pub event: EventEnvelope,
+    pub genesis: OpId,
+}
+
 impl<S: crate::oplog::Storage> Oplog<S> {
     pub fn create_topic_genesis(
         &self,
@@ -143,6 +152,102 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             |_, _, _| Ok(AdmissionEffects::default()),
         )
         .map(|(op, _)| op)
+    }
+
+    /// Appends every event as [`Self::create_event_on`] would, one after another, in one storage
+    /// transaction or not at all, and returns their ops in the same order. A store without a
+    /// joint transaction refuses events of several topics; append those one by one.
+    pub fn create_events(&self, events: &[BoundEvent], signer: &impl Signer) -> Result<Vec<Op>> {
+        let mut topics = BTreeMap::<TopicId, Vec<usize>>::new();
+        for (index, event) in events.iter().enumerate() {
+            topics.entry(event.topic_id).or_default().push(index);
+        }
+        let mut signed = vec![None; events.len()];
+        // Held across retries, so a slow received batch of a topic is not voided.
+        let _turn = self.turns.take_all(topics.keys().copied().collect())?;
+        for attempt in 0..MAX_ADMISSION_RETRIES {
+            conflict_pause(attempt);
+            let admitted = topics
+                .iter()
+                .map(|(topic_id, chain)| {
+                    self.chain_events(topic_id, (events, chain), signer, &mut signed)
+                })
+                .collect::<Result<Vec<_>>>()
+                .and_then(|batches| self.storage.put_admitted_batches(batches));
+            match admitted {
+                Ok(()) => return Ok(signed.into_iter().flatten().collect()),
+                Err(err) if is_admission_race(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::AdmissionConflict)
+    }
+
+    /// Signs the events of `topic_id`, which `chain` names, each on top of the one before, and
+    /// builds the batch that admits them. `signed` keeps every op for a retry to reuse.
+    fn chain_events(
+        &self,
+        topic_id: &TopicId,
+        (events, chain): (&[BoundEvent], &[usize]),
+        signer: &impl Signer,
+        signed: &mut [Option<Op>],
+    ) -> Result<AdmittedBatch> {
+        let author = signer.peer_id();
+        let actor_id = actor_id_for(*topic_id, author);
+        let state = self
+            .storage
+            .topic_state(topic_id)?
+            .ok_or(Error::TopicNotFound)?;
+        if !state.members.contains(&author) {
+            return Err(Error::NotTopicMember);
+        }
+        let mut tip = self.storage.actor_tip(topic_id, &actor_id)?;
+        if tip.is_none()
+            && self
+                .storage
+                .read_snapshot(|read| read.actor_count(topic_id))?
+                >= crate::sync::MAX_TOPIC_ACTORS
+        {
+            return Err(Error::TopicFull);
+        }
+        let mut deps = state.heads.clone();
+        let mut generation = self.storage.max_generation(topic_id)?;
+        let mut ops = Vec::with_capacity(chain.len());
+        for index in chain {
+            let bound = &events[*index];
+            if bound.genesis != state.genesis {
+                return Err(Error::GenesisMoved);
+            }
+            if bound.actor_id != actor_id {
+                return Err(Error::ActorAuthorMismatch);
+            }
+            let (actor_seq, actor_prev) = next_actor_position(tip)?;
+            deps.extend(actor_prev);
+            generation = checked_next(generation)?;
+            let body = OpBody {
+                topic_id: *topic_id,
+                author,
+                actor_id,
+                actor_seq,
+                actor_prev,
+                deps,
+                generation,
+                payload: TopicPayload::Event(bound.event.clone()),
+            };
+            let op = match signed[*index].take().filter(|op| op.signed.body == body) {
+                Some(op) => op,
+                None => {
+                    let op = Op::sign(body, signer)?;
+                    op.validate()?;
+                    op
+                }
+            };
+            tip = Some((actor_seq, op.id));
+            deps = [op.id].into();
+            signed[*index] = Some(op.clone());
+            ops.push(op);
+        }
+        self.append_batch(ops, &state)
     }
 
     pub(crate) fn create_event_effects<F>(
@@ -712,8 +817,8 @@ mod tests {
 
     use ed25519_dalek::Signature;
 
-    use crate::oplog::Oplog;
-    use crate::storage::Storage;
+    use crate::oplog::{BoundEvent, Oplog};
+    use crate::storage::{MemoryStorage, Storage};
     use crate::{
         Ed25519Signer, Error, EventEnvelope, Op, OpBody, PeerId, ReplicationPolicy, Result, Signer,
         TopicControl, TopicGenesis, TopicId, TopicPayload, actor_id_for,
@@ -884,6 +989,91 @@ mod tests {
         let result = log.create_event_op(topic, actor, note(0), &stranger);
         assert!(matches!(result, Err(Error::NotTopicMember)));
         assert_eq!(stranger.signed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Topics of `owner` with only their geneses, and one event bound to each.
+    fn bound_events<S: Storage>(
+        log: &Oplog<S>,
+        owner: &impl Signer,
+        names: [&str; 3],
+    ) -> [BoundEvent; 3] {
+        names.map(|name| {
+            let topic_id = TopicId::hash(name);
+            let actor_id = actor_id_for(topic_id, owner.peer_id());
+            let genesis = TopicGenesis::new("test.note", []);
+            let genesis = log
+                .create_topic_genesis(topic_id, actor_id, genesis, owner)
+                .unwrap()
+                .id;
+            BoundEvent {
+                topic_id,
+                actor_id,
+                event: note(0),
+                genesis,
+            }
+        })
+    }
+
+    /// A joint append that loses to other commits tries again with the ops it already signed.
+    #[test]
+    fn conflict_keeps_signatures() {
+        let storage = crate::tests::support::StaleReadStorage::new(MemoryStorage::new());
+        let log = Oplog::with_storage(storage.clone());
+        let owner = CountingSigner {
+            inner: Ed25519Signer::from_bytes(&[88; 32]),
+            signed: AtomicUsize::new(0),
+        };
+        let events = bound_events(&log, &owner, ["keep-a", "keep-b", "keep-c"]);
+        storage.take_admissions();
+        owner.signed.store(0, Ordering::SeqCst);
+        storage.conflict_writes(2);
+        assert_eq!(log.create_events(&events, &owner).unwrap().len(), 3);
+        assert_eq!(storage.conflicts.load(Ordering::SeqCst), 0);
+        assert_eq!(owner.signed.load(Ordering::SeqCst), 3);
+        assert_eq!(storage.take_admissions(), [3]);
+    }
+
+    /// A joint append waits for the turn of each of its topics, and other topics go on.
+    #[test]
+    fn events_wait_turn() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use crate::tests::support::{Gate, GatePoint, StaleReadStorage};
+
+        let storage = StaleReadStorage::new(MemoryStorage::new());
+        let log = Oplog::with_storage(storage.clone());
+        let owner = Ed25519Signer::from_bytes(&[89; 32]);
+        let [paused, joined, other] =
+            bound_events(&log, &owner, ["wait-paused", "wait-joined", "wait-other"]);
+        let gate = Arc::new(Gate::default());
+        let release = gate.releaser();
+        storage.arm_read(GatePoint::Admit(paused.topic_id), Arc::clone(&gate));
+        let append = |events: Vec<BoundEvent>| {
+            let (log, skip) = (log.clone(), gate.skipper());
+            std::thread::spawn(move || {
+                let _skip = skip;
+                let owner = Ed25519Signer::from_bytes(&[89; 32]);
+                log.create_events(&events, &owner).unwrap().len()
+            })
+        };
+        let first = append(vec![paused.clone()]);
+        gate.expect_arrival("the paused append");
+        let both = append(vec![joined.clone(), paused.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while log.turns.waiting() < 1 {
+            assert!(Instant::now() < deadline, "the joint append never waited");
+            std::thread::yield_now();
+        }
+        log.create_events(&[other], &owner).unwrap();
+        let tip = |event: &BoundEvent| {
+            let tip = storage.actor_tip(&event.topic_id, &event.actor_id);
+            tip.unwrap().unwrap().0
+        };
+        assert_eq!((tip(&joined), tip(&paused)), (1, 1));
+        drop(release);
+        assert_eq!((first.join().unwrap(), both.join().unwrap()), (1, 2));
+        assert_eq!((tip(&joined), tip(&paused)), (2, 3));
     }
 
     /// An event of the forked test topics, whose genesis expects notes.

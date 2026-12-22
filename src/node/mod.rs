@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod ahead;
 mod bootstrap;
 mod builder;
 #[cfg(feature = "iroh")]
@@ -13,6 +14,7 @@ mod network;
 mod peers;
 mod topic;
 
+pub(crate) use ahead::Ahead;
 #[cfg(test)]
 pub(crate) use peers::{PEER_FAILURE_LIMIT, select_sync_peers};
 use peers::{PeerHealthStore, select_sync_targets};
@@ -20,7 +22,7 @@ pub use topic::{RawTopic, Topic};
 
 use crate::ActorClock;
 use crate::history::{DagQuery, HistoryCursor, HistoryOrder, ordered};
-use crate::oplog::{Oplog, subset_entries_in, topological_subset_entries};
+use crate::oplog::{BoundEvent, Oplog, subset_entries_in, topological_subset_entries};
 use crate::reducer::{EventRecord, HistoryEntry, HistoryPage};
 use crate::storage::{AdmissionEffects, OpMeta, StagedTopic, SyncObligation, TopicState};
 use crate::storage::{
@@ -510,6 +512,16 @@ impl<S: Storage> Irokle<S> {
         source_peer_id: PeerId,
         data: SyncData,
     ) -> Result<ReceiveOutcome> {
+        self.receive_after(source_peer_id, data, &Ahead::default())
+    }
+
+    /// [`Self::receive_sync_outcome`] for data of a stream that `ahead` was done for.
+    pub(crate) fn receive_after(
+        &self,
+        source_peer_id: PeerId,
+        data: SyncData,
+        ahead: &Ahead,
+    ) -> Result<ReceiveOutcome> {
         // Verify each op once up front; staging and the real admission below
         // reuse the result instead of re-running the ed25519 verification.
         for op in &data.ops {
@@ -519,7 +531,7 @@ impl<S: Storage> Irokle<S> {
         }
         let mut verified = BTreeSet::new();
         for op in &data.ops {
-            op.validate()?;
+            ahead.validate(op)?;
             verified.insert(op.id);
         }
         let forwarded = std::cell::RefCell::new(BTreeSet::new());
@@ -555,6 +567,8 @@ impl<S: Storage> Irokle<S> {
         };
         ack.accepted
             .extend(promoted.intersection(&verified).copied());
+        ack.accepted
+            .extend(ahead.admitted.intersection(&verified).copied());
         if let Err(source) = ack.sign(&self.config.signer) {
             self.resync_committed(source_peer_id, ack.topic_id);
             return Err(Error::ReceiveCommitted {
@@ -880,6 +894,12 @@ impl<S: Storage> Irokle<S> {
         self.storage()
             .update_sync_status(&peer_id, &topic_id, &update)?;
         Ok(())
+    }
+
+    /// Appends events of many topics, signed by this node, in one transaction or not at all; see
+    /// [`Oplog::create_events`]. Like that call it schedules no replication.
+    pub fn create_events(&self, events: &[BoundEvent]) -> Result<Vec<Op>> {
+        self.oplog.create_events(events, &self.config.signer)
     }
 
     pub(crate) fn publish_event<E: Event>(

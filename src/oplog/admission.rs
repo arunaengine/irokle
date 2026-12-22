@@ -258,7 +258,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             batch,
             pending,
             projection_epoch,
-            projections,
+            mut projections,
             projection_tips,
         }) = self.build_batch(
             source_peer,
@@ -324,17 +324,75 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             })?;
         }
 
-        // A reset or integrity recheck must also invalidate in-flight cache writes.
+        projections.retain(|id, _| projection_tips.contains(id));
+        self.keep_projections(&projection_epoch, projections);
+        Ok(accepted)
+    }
+
+    /// Admits the ops one source sent for several stored topics in one transaction and returns
+    /// what it admitted of each. A topic that fails, waits for a dependency or left the genesis
+    /// named here is left out without a word: the caller still receives every topic on its own.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn receive_together(
+        &self,
+        source_peer: crate::PeerId,
+        topics: BTreeMap<TopicId, (OpId, Vec<Op>)>,
+        verified: &BTreeSet<OpId>,
+        effects: ReceiveEffects<'_>,
+    ) -> Result<BTreeMap<TopicId, BTreeSet<OpId>>> {
+        let _turn = self.turns.take_all(topics.keys().copied().collect())?;
+        let mut admitted = BTreeMap::new();
+        let mut batches = Vec::new();
+        let mut listed = Vec::new();
+        let mut kept = Vec::new();
+        for (topic_id, (genesis, ops)) in topics {
+            let holes = self.integrity.listed(&ops)?;
+            let built =
+                match self.build_batch(Some(source_peer), ops, verified, false, Some(effects)) {
+                    Ok(Some(built)) => built,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::debug!(%topic_id, %error, "left a topic to its own admission");
+                        continue;
+                    }
+                };
+            let state = built.batch.expected_topic_state.as_ref();
+            if !built.pending.is_empty()
+                || built.batch.entries.is_empty()
+                || state.map(|state| state.genesis) != Some(genesis)
+            {
+                continue;
+            }
+            // Only the states worth caching stay, so many topics do not hold one full
+            // projection budget each until the commit.
+            let mut projections = built.projections;
+            projections.retain(|id, _| built.projection_tips.contains(id));
+            kept.push((built.projection_epoch, projections));
+            listed.extend(holes);
+            admitted.insert(topic_id, built.accepted);
+            batches.push(built.batch);
+        }
+        if batches.is_empty() {
+            return Ok(admitted);
+        }
+        self.storage.put_admitted_batches(batches)?;
+        self.fill_holes(listed);
+        for (epoch, projections) in kept {
+            self.keep_projections(&epoch, projections);
+        }
+        Ok(admitted)
+    }
+
+    /// Caches membership states a committed batch computed. A reset or integrity recheck since
+    /// `epoch` must also invalidate these in-flight cache writes.
+    fn keep_projections(&self, epoch: &Arc<()>, projections: BTreeMap<OpId, Arc<TopicState>>) {
         if let Ok(mut cache) = self.membership_cache()
-            && Arc::ptr_eq(&projection_epoch, &cache.epoch)
+            && Arc::ptr_eq(epoch, &cache.epoch)
         {
-            for id in projection_tips {
-                if let Some(state) = projections.get(&id)
-                    && !cache.states.contains_key(&id)
-                    && state_bytes(state) <= MAX_PROJECTION_BYTES
-                {
+            for (id, state) in projections {
+                if !cache.states.contains_key(&id) && state_bytes(&state) <= MAX_PROJECTION_BYTES {
                     while cache.states.len() >= MAX_CACHED_PROJECTIONS
-                        || projection_bytes(cache.states.values()) + state_bytes(state)
+                        || projection_bytes(cache.states.values()) + state_bytes(&state)
                             > MAX_PROJECTION_BYTES
                     {
                         let Some(oldest) = cache.order.pop_front() else {
@@ -342,12 +400,27 @@ impl<S: crate::oplog::Storage> Oplog<S> {
                         };
                         cache.states.remove(&oldest);
                     }
-                    cache.states.insert(id, Arc::clone(state));
+                    cache.states.insert(id, state);
                     cache.order.push_back(id);
                 }
             }
         }
-        Ok(accepted)
+    }
+
+    /// The batch that appends all of `ops`, whose signatures the caller checked, to the topic
+    /// at `state`. A topic that has moved on is a conflict the caller retries.
+    pub(super) fn append_batch(&self, ops: Vec<Op>, state: &TopicState) -> Result<AdmittedBatch> {
+        let ids = ops.iter().map(|op| op.id).collect();
+        let built = self
+            .build_batch(None, ops, &ids, false, None)?
+            .ok_or(Error::AdmissionConflict)?;
+        if let Some(dep) = built.pending.iter().find_map(|(_, deps)| deps.first()) {
+            return Err(Error::MissingDependency(*dep));
+        }
+        if built.accepted != ids || built.batch.expected_topic_state.as_ref() != Some(state) {
+            return Err(Error::AdmissionConflict);
+        }
+        Ok(built.batch)
     }
 
     /// Validate `ops` against the stored topic, or against a fresh topic when

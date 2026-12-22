@@ -26,7 +26,7 @@ mod staging;
 
 pub use budget::{MemoryDomain, MemoryLimits, MemoryUsage};
 
-use budget::{Budget, Charge};
+use budget::{Budget, Charge, NodePlan};
 use metadata::{MetadataKey, MetadataPlan};
 use staging::Staging;
 
@@ -212,6 +212,27 @@ impl Storage for MemoryStorage {
         let mut inner = self.lock()?;
         let quota = inner.quota(&self.limits);
         admit_batch_locked(&mut inner, batch, quota)
+    }
+    fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        // A namespace holds one topic, so its quota never has to cover several batches.
+        if batches.len() > 1 {
+            self.main_store()?;
+        }
+        let mut inner = self.lock()?;
+        let quota = inner.quota(&self.limits);
+        let mut topics = BTreeSet::new();
+        let mut plans = Vec::with_capacity(batches.len());
+        for batch in batches {
+            // A second batch of a topic would not see the heads the first one moves.
+            if !topics.insert(batch.topic_id) {
+                return Err(Error::AdmissionConflict);
+            }
+            plans.push(plan_batch_locked(&inner, batch, quota)?);
+        }
+        for plan in plans {
+            write_batch_locked(&mut inner, plan)?;
+        }
+        Ok(())
     }
 
     fn get_op(&self, id: &OpId) -> Result<Option<Op>> {
@@ -1199,6 +1220,32 @@ fn admit_batch_locked(
     batch: AdmittedBatch,
     quota: Option<StagingQuota>,
 ) -> Result<()> {
+    let plan = plan_batch_locked(inner, batch, quota)?;
+    write_batch_locked(inner, plan)
+}
+
+/// A checked batch with every charge it needs, so writing it cannot be refused.
+struct BatchPlan {
+    topic_id: TopicId,
+    entries: Vec<(Op, OpMeta)>,
+    heads: BTreeSet<OpId>,
+    topic_state: Option<TopicState>,
+    clock: ActorClock,
+    fingerprint: [u8; 32],
+    effects: BTreeMap<(PeerId, ObligationKind), SyncObligation>,
+    removed_peers: Vec<PeerId>,
+    staged_bytes: u64,
+    charges: BTreeMap<OpId, RecordCharge>,
+    nodes: NodePlan,
+    reservation: MetadataPlan,
+    _workspace: [Charge; 2],
+}
+
+fn plan_batch_locked(
+    inner: &MemoryInner,
+    batch: AdmittedBatch,
+    quota: Option<StagingQuota>,
+) -> Result<BatchPlan> {
     validate_batch(&batch)?;
     if inner
         .heads
@@ -1227,7 +1274,7 @@ fn admit_batch_locked(
         .as_ref()
         .or(batch.expected_topic_state.as_ref())
         .map(|state| state.genesis);
-    let _effects = metadata::merge_workspace(inner, batch.effects.sync_obligations.iter())?;
+    let merging = metadata::merge_workspace(inner, batch.effects.sync_obligations.iter())?;
     let mut effects = BTreeMap::new();
     for obligation in &batch.effects.sync_obligations {
         let ack = inner.peer_acks.get(&(obligation.peer_id, batch.topic_id));
@@ -1339,7 +1386,7 @@ fn admit_batch_locked(
         .get(&topic_id)
         .cloned()
         .unwrap_or_default();
-    let _workspace = inner.budget.reserve(
+    let workspace = inner.budget.reserve(
         MemoryDomain::Workspace,
         ActorClock::allocation_bound(
             previous
@@ -1367,21 +1414,43 @@ fn admit_batch_locked(
         reservation.obligation(inner, obligation)?;
     }
     let fingerprint = topic_fingerprint_for(&heads, &projected)?;
+    let mut staged_bytes = 0;
     if let Some(quota) = quota {
-        let mut charge = 0;
         for (op, _) in &new_entries {
             if !inner.ops.contains_key(&op.id) {
-                charge += pending_op_bytes(op)? as u64;
+                staged_bytes += pending_op_bytes(op)? as u64;
             }
         }
-        quota.check(inner.admitted_bytes + inner.pending_usage.bytes, charge)?;
-        inner.admitted_bytes += charge;
+        quota.check(
+            inner.admitted_bytes + inner.pending_usage.bytes,
+            staged_bytes,
+        )?;
     }
+    Ok(BatchPlan {
+        topic_id,
+        entries: new_entries,
+        heads,
+        topic_state,
+        clock: projected,
+        fingerprint,
+        effects,
+        removed_peers,
+        staged_bytes,
+        charges,
+        nodes,
+        reservation,
+        _workspace: [merging, workspace],
+    })
+}
 
-    nodes.commit();
-    reservation.commit(inner);
+/// Writes a plan made under the same lock. It fails only on broken pending counters.
+fn write_batch_locked(inner: &mut MemoryInner, plan: BatchPlan) -> Result<()> {
+    let topic_id = plan.topic_id;
+    inner.admitted_bytes += plan.staged_bytes;
+    plan.nodes.commit();
+    plan.reservation.commit(inner);
 
-    for (mut op, meta) in new_entries {
+    for (mut op, meta) in plan.entries {
         own_payload(&mut op.signed.body.payload);
         inner
             .topic_ops
@@ -1417,18 +1486,18 @@ fn admit_batch_locked(
         inner.ops.insert(op.id, op);
     }
 
-    inner.charges.extend(charges);
-    inner.actor_clock.insert(topic_id, projected);
+    inner.charges.extend(plan.charges);
+    inner.actor_clock.insert(topic_id, plan.clock);
 
-    inner.heads.insert(topic_id, heads.clone());
-    inner.topic_fingerprint.insert(topic_id, fingerprint);
-    if let Some(state) = topic_state {
+    inner.heads.insert(topic_id, plan.heads);
+    inner.topic_fingerprint.insert(topic_id, plan.fingerprint);
+    if let Some(state) = plan.topic_state {
         inner.topics.insert(state.topic_id, state);
     }
-    for obligation in effects.into_values() {
+    for obligation in plan.effects.into_values() {
         put_obligation_locked(inner, obligation);
     }
-    for peer_id in removed_peers {
+    for peer_id in plan.removed_peers {
         inner.obligations.remove(&(topic_id, peer_id));
         inner.sync_statuses.remove(&(topic_id, peer_id));
         inner.peer_acks.remove(&(peer_id, topic_id));

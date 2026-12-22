@@ -32,7 +32,7 @@ pub use node::{
     WriteConcern,
 };
 pub use op::{Op, OpBody, SignedOp};
-pub use oplog::{Admitted, EvictedOp, TopicEviction};
+pub use oplog::{Admitted, BoundEvent, EvictedOp, TopicEviction};
 #[doc(hidden)]
 pub use serde as __serde;
 #[cfg(feature = "database")]

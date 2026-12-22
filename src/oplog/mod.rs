@@ -23,6 +23,7 @@ mod pending;
 mod topology;
 mod turns;
 
+pub use creation::BoundEvent;
 pub(crate) use genesis::is_structural_genesis;
 pub(crate) use integrity::{Holes, Integrity};
 pub(crate) use topology::topological_ids;
