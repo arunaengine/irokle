@@ -23,12 +23,17 @@ fn signer(seed: u8) -> Ed25519Signer {
 /// Bob's node with `known` admitted, sharing syncs if `shares`, and its transport.
 async fn bob(known: &[Op], shares: bool) -> (net::IrohNet<Store>, Store) {
     let storage = StaleReadStorage::new(MemoryStorage::new());
+    let net = bob_over(storage.clone(), known).await;
+    storage.syncs.store(shares, Ordering::SeqCst);
+    storage.take_admissions();
+    (net, storage)
+}
+
+async fn bob_over<S: Storage>(storage: S, known: &[Op]) -> net::IrohNet<S> {
     let log = Oplog::with_storage(storage.clone());
     for op in known {
         log.receive_op(op.clone()).unwrap();
     }
-    storage.syncs.store(shares, Ordering::SeqCst);
-    storage.take_admissions();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
         .secret_key(iroh::SecretKey::from_bytes(&[BOB; 32]))
         .bind()
@@ -39,8 +44,8 @@ async fn bob(known: &[Op], shares: bool) -> (net::IrohNet<Store>, Store) {
         default_write_concern: WriteConcern::Local,
         peer_whitelist: None,
     };
-    let node = Irokle::with_storage(storage.clone(), config).unwrap();
-    (net::IrohNet::new(endpoint, node).unwrap(), storage)
+    let node = Irokle::with_storage(storage, config).unwrap();
+    net::IrohNet::new(endpoint, node).unwrap()
 }
 
 /// The op of `author` that follows its own `prev` and depends on `deps` as well.
@@ -197,6 +202,30 @@ async fn stream_admits_together() {
         assert_eq!(accepted(&replies, topic), Some(ids(&ops[1..sent])));
         assert!(store.has_sync_obligations(&carol, &topic).unwrap());
     }
+}
+
+/// On a database that syncs its commits, the data of several topics costs one sync.
+#[cfg(feature = "database")]
+#[test]
+fn stream_costs_sync() {
+    let topics = ["first", "second", "third"].map(|name| chain(ALICE, &[BOB], name, 3));
+    let known = topics.iter().map(|ops| ops[0].clone()).collect::<Vec<_>>();
+    let messages = topics
+        .iter()
+        .flat_map(|ops| [open(topic_of(ops)), data(topic_of(ops), &ops[1..])])
+        .collect::<Vec<_>>();
+    let alice = iroh::EndpointId::from_bytes(signer(ALICE).peer_id().as_bytes()).unwrap();
+    crate::tests::batches::database::each_sharing(|_, db, storage| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let net = runtime.block_on(bob_over(storage.clone(), &known));
+        let syncs = db.sync_count();
+        let replies = net.handle_messages(alice, messages.clone()).unwrap();
+        assert_eq!(db.sync_count(), syncs + 1);
+        for ops in &topics {
+            assert_eq!(accepted(&replies, topic_of(ops)), Some(ids(&ops[1..])));
+        }
+        runtime.block_on(net.shutdown());
+    });
 }
 
 /// Every signature of a stream is checked once, though its ops are handled twice.
