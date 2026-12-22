@@ -3,6 +3,8 @@ pub(crate) use std::sync::{Arc, Barrier};
 pub(crate) use std::thread;
 
 pub(crate) use bytes::Bytes;
+#[cfg(feature = "database")]
+use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions, OpenOptions};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::{
@@ -86,17 +88,101 @@ impl Corrupt for StaleReadStorage {
     }
 }
 
-#[cfg(feature = "fjall")]
-impl Corrupt for crate::storage::FjallStorage {
+#[cfg(feature = "database")]
+impl Corrupt for crate::storage::DatabaseStorage {
     fn drop_op_record(&self, id: &OpId) {
-        crate::storage::FjallStorage::drop_op_record(self, id);
+        crate::storage::DatabaseStorage::drop_op_record(self, id);
     }
     fn drop_meta_record(&self, id: &OpId) {
-        crate::storage::FjallStorage::drop_meta_record(self, id);
+        crate::storage::DatabaseStorage::drop_meta_record(self, id);
     }
     fn orphan_op(&self, op: &Op, meta: &crate::storage::OpMeta) {
-        crate::storage::FjallStorage::orphan_op(self, op, meta);
+        crate::storage::DatabaseStorage::orphan_op(self, op, meta);
     }
+}
+
+/// Where a test keeps the database of its store. Rows in memory last as long as this value.
+#[cfg(feature = "database")]
+pub(crate) struct Place {
+    pub(crate) kind: DatabaseKind,
+    pub(crate) folder: std::path::PathBuf,
+    memory: std::sync::Mutex<Database>,
+}
+
+#[cfg(feature = "database")]
+impl Place {
+    pub(crate) fn new(kind: DatabaseKind, folder: &std::path::Path) -> Self {
+        Self {
+            kind,
+            folder: folder.to_path_buf(),
+            memory: std::sync::Mutex::new(Database::memory()),
+        }
+    }
+
+    /// Opens the database again, once the test dropped every earlier handle. Without files this
+    /// is a fresh database with the same rows.
+    pub(crate) fn database(&self) -> Database {
+        if self.kind != DatabaseKind::Memory {
+            return Database::open(self.kind, &self.folder, OpenOptions::new()).unwrap();
+        }
+        let mut memory = self.memory.lock().unwrap();
+        let fresh = Database::memory();
+        let mut batch = fresh.batch();
+        for name in memory.keyspace_names().unwrap() {
+            let rows = memory.keyspace(&name, KeyspaceOptions::default()).unwrap();
+            let copy = fresh.keyspace(&name, KeyspaceOptions::default()).unwrap();
+            for row in rows.iter() {
+                let (key, value) = row.into_inner().unwrap();
+                batch.insert(&copy, key, value);
+            }
+        }
+        batch.commit().unwrap();
+        *memory = fresh.clone();
+        fresh
+    }
+
+    pub(crate) fn store(&self) -> crate::storage::DatabaseStorage {
+        crate::storage::DatabaseStorage::from_database(self.database()).unwrap()
+    }
+}
+
+/// Runs `test` on the store over memory and over every durable database this build has.
+#[cfg(feature = "database")]
+pub(crate) fn each_database(test: impl Fn(&Place)) {
+    for kind in built_kinds() {
+        // Shown with a failure, which would not name the database otherwise.
+        println!("database {kind}");
+        let folder = tempfile::tempdir().unwrap();
+        test(&Place::new(kind, folder.path()));
+    }
+}
+
+/// Memory and every durable database this build has an adapter for.
+#[cfg(feature = "database")]
+pub(crate) fn built_kinds() -> Vec<DatabaseKind> {
+    static BUILT: std::sync::LazyLock<Vec<DatabaseKind>> = std::sync::LazyLock::new(|| {
+        let built = |kind: &&DatabaseKind| {
+            let folder = tempfile::tempdir().unwrap();
+            let opened = Database::open(**kind, folder.path(), OpenOptions::new());
+            !matches!(opened, Err(error) if error.kind() == ErrorKind::Unsupported)
+        };
+        let durable = DatabaseKind::DURABLE.iter();
+        let kinds = [DatabaseKind::Memory].iter().chain(durable);
+        kinds.filter(built).copied().collect()
+    });
+    BUILT.clone()
+}
+
+/// The database a store of the default kind keeps in `folder`.
+#[cfg(feature = "fjall")]
+pub(crate) fn open_database(folder: impl AsRef<std::path::Path>) -> Database {
+    Database::open(DatabaseKind::default(), folder, OpenOptions::new()).unwrap()
+}
+
+/// What a database answers once it refuses writes.
+#[cfg(feature = "database")]
+pub(crate) fn refusal() -> commonstorage::Error {
+    commonstorage::Error::new(ErrorKind::Refused, "an earlier commit failed")
 }
 
 /// Meeting point a test arms inside a storage read so two calls provably
