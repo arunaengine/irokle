@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::oplog::Oplog;
+use crate::oplog::{BoundEvent, Oplog};
 use crate::storage::{
     AdmissionEffects, AdmittedBatch, FjallStorage, OpMeta, PeerAck, SnapshotRead, SyncObligation,
     SyncStatusUpdate, TopicState, TopicView,
@@ -465,6 +465,132 @@ fn offline_publish() {
         let params = format!("ops={len} peers=3");
         each_backend("publish", &params, |s| publish(s, len), |s| publish(s, len));
     }
+}
+
+/// `topics` new topics of `owner`, and `len` events bound to them in turn.
+fn bound_events<S: Storage>(
+    log: &Oplog<S>,
+    owner: &Ed25519Signer,
+    topics: usize,
+    len: usize,
+) -> Vec<BoundEvent> {
+    let bound = (0..topics)
+        .map(|index| {
+            let topic = TopicId::hash(format!("bench-bound-{index}"));
+            let actor = actor_id_for(topic, owner.peer_id());
+            let genesis = TopicGenesis::new(Note::TYPE_ID, []);
+            let genesis = log
+                .create_topic_genesis(topic, actor, genesis, owner)
+                .unwrap();
+            (topic, actor, genesis.id)
+        })
+        .collect::<Vec<_>>();
+    (0..len)
+        .map(|index| {
+            let TopicPayload::Event(event) = note(index) else {
+                unreachable!()
+            };
+            let (topic_id, actor_id, genesis) = bound[index % topics];
+            BoundEvent {
+                topic_id,
+                actor_id,
+                event,
+                genesis,
+            }
+        })
+        .collect()
+}
+
+fn append_bound<S: Storage>(log: &Oplog<S>, owner: &Ed25519Signer, event: BoundEvent) {
+    let (topic, actor) = (event.topic_id, event.actor_id);
+    log.create_event_on(topic, actor, event.event, owner, event.genesis)
+        .unwrap();
+}
+
+/// 512 events on 64 topics, one by one or through one joint call. A store that refuses the
+/// joint call takes one call per topic, which `calls` shows.
+fn publish_topics<S: Storage + PayloadReads>(storage: Counting<S>, joint: bool) -> Sample {
+    let owner = signer(14);
+    let log = Oplog::with_storage(storage.clone());
+    let events = bound_events(&log, &owner, 64, 512);
+    let attempts = storage.inner.transaction_attempts();
+    let started = Instant::now();
+    let mut calls = 1;
+    if !joint {
+        calls = events.len() as u64;
+        for event in events {
+            append_bound(&log, &owner, event);
+        }
+    } else if log.create_events(&events, &owner).is_err() {
+        let mut topics = BTreeMap::<TopicId, Vec<BoundEvent>>::new();
+        for event in events {
+            topics.entry(event.topic_id).or_default().push(event);
+        }
+        calls = topics.len() as u64;
+        for events in topics.values() {
+            log.create_events(events, &owner).unwrap();
+        }
+    }
+    let ms = millis(started);
+    let attempts = storage.inner.transaction_attempts() - attempts;
+    Sample {
+        ms,
+        counters: vec![("calls", calls), ("tx_attempts", attempts)],
+    }
+}
+
+/// 16 threads that each publish 32 events to a topic of their own at the same time.
+fn publish_threads<S: Storage + PayloadReads>(storage: Counting<S>) -> Sample {
+    let owner = signer(15);
+    let log = Oplog::with_storage(storage.clone());
+    let mut events = bound_events(&log, &owner, 16, 512);
+    events.sort_by_key(|event| event.topic_id);
+    let attempts = storage.inner.transaction_attempts();
+    let start = Barrier::new(17);
+    let started = thread::scope(|scope| {
+        for own in events.chunks(32) {
+            let (log, owner, start) = (&log, &owner, &start);
+            scope.spawn(move || {
+                start.wait();
+                for event in own {
+                    append_bound(log, owner, event.clone());
+                }
+            });
+        }
+        start.wait();
+        Instant::now()
+    });
+    let ms = millis(started);
+    let attempts = storage.inner.transaction_attempts() - attempts;
+    Sample {
+        ms,
+        counters: vec![("tx_attempts", attempts)],
+    }
+}
+
+#[test]
+#[ignore = "measurement, run explicitly"]
+fn topics_publish() {
+    for joint in [false, true] {
+        let params = format!("ops=512 topics=64 joint={joint}");
+        each_backend(
+            "publish_topics",
+            &params,
+            |s| publish_topics(s, joint),
+            |s| publish_topics(s, joint),
+        );
+    }
+}
+
+#[test]
+#[ignore = "measurement, run explicitly"]
+fn threads_publish() {
+    each_backend(
+        "publish_threads",
+        "ops=512 threads=16",
+        publish_threads,
+        publish_threads,
+    );
 }
 
 /// A received backlog in pages of 256 while two other selected peers exist.
