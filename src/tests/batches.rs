@@ -279,47 +279,112 @@ fn opposite_orders_finish() {
     }
 }
 
-#[cfg(feature = "fjall")]
-mod fjall {
+#[cfg(feature = "database")]
+mod database {
+    use commonstorage::{Durability, Failure};
+
     use crate::storage::DatabaseStorage;
     use crate::tests::batches::*;
 
-    /// Without a joint transaction a store refuses several topics before it writes any.
+    /// Two batches commit in one transaction with one sync. A stale one among them keeps both
+    /// out, also after a reopen.
     #[test]
-    fn several_topics_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = DatabaseStorage::open(dir.path()).unwrap();
-        let batches = vec![next_batch(&storage, 1), next_batch(&storage, 2)];
-        let error = refused_together(&storage, batches);
-        assert!(matches!(error, Error::Storage(_)));
+    fn joint_admission_atomic() {
+        each_database(|place| {
+            let db = place.database();
+            let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+            let (fresh, stale) = (next_batch(&storage, 1), next_batch(&storage, 2));
+            storage.put_admitted_batch(stale.clone()).unwrap();
+            let error = refused_together(&storage, vec![fresh.clone(), stale]);
+            assert!(matches!(error, Error::AdmissionConflict));
+            let error = refused_together(&storage, vec![fresh.clone(), fresh.clone()]);
+            assert!(matches!(error, Error::AdmissionConflict));
+            let before = view(&storage, fresh.topic_id);
+            drop((storage, db));
 
-        let shapes = Shapes::new();
-        let log = shapes.log(storage);
-        let before = shapes.views(&log);
-        let events = [shapes.event(0, "a"), shapes.event(1, "b")];
-        let error = log.create_events(&events, &shapes.owner).unwrap_err();
-        assert!(matches!(error, Error::Storage(_)));
-        assert_eq!(shapes.views(&log), before);
+            let db = place.database();
+            let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+            assert_eq!(view(&storage, fresh.topic_id), before);
+            let batches = vec![fresh, next_batch(&storage, 3)];
+            let attempts = storage.counters().transaction_attempts;
+            let syncs = db.sync_count();
+            storage.put_admitted_batches(batches.clone()).unwrap();
+            storage.put_admitted_batches(Vec::new()).unwrap();
+            assert_eq!(storage.counters().transaction_attempts, attempts + 1);
+            assert_eq!(db.sync_count(), syncs + 1);
+            drop((storage, db));
+            assert_stored(&place.store(), &batches, true);
+        });
     }
 
-    /// Events of one topic take one synced transaction and are all there after a reopen.
+    fn assert_stored(storage: &DatabaseStorage, batches: &[AdmittedBatch], stored: bool) {
+        for batch in batches {
+            let held = storage.dep_resolvable(&batch.entries[0].0.id).unwrap();
+            assert_eq!(held, stored);
+            let heads = storage.heads(&batch.topic_id).unwrap();
+            let expected = if stored {
+                &batch.heads
+            } else {
+                &batch.expected_heads
+            };
+            assert_eq!(&heads, expected);
+        }
+    }
+
+    /// After a commit with an unknown outcome a reopened store holds every batch or none.
+    #[test]
+    fn unknown_outcome_whole() {
+        each_database(|place| {
+            for (seed, failure) in [(1, Failure::BeforeChange), (3, Failure::AfterChange)] {
+                let db = place.database();
+                let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+                let batches = vec![next_batch(&storage, seed), next_batch(&storage, seed + 1)];
+                db.fail_next(failure, std::io::Error::other("no disk").into());
+                let error = storage.put_admitted_batches(batches.clone()).unwrap_err();
+                assert!(matches!(error, Error::ReopenRequired(_)), "{error}");
+                drop((storage, db));
+                assert_stored(&place.store(), &batches, failure == Failure::AfterChange);
+            }
+        });
+    }
+
+    /// Joint events are the events single publishes append, in one commit, after a reopen too.
     #[test]
     fn events_survive_reopen() {
         let shapes = Shapes::new();
-        let events = ["a", "b", "c"].map(|text| shapes.event(0, text));
+        let events =
+            [(0, "a"), (1, "b"), (0, "c"), (2, "d")].map(|(index, text)| shapes.event(index, text));
         let single = shapes.log(MemoryStorage::new());
         let expected = append_singly(&single, &shapes, &events);
+        each_database(|place| {
+            let db = place.database();
+            let log = shapes.log(DatabaseStorage::from_database(db.clone()).unwrap());
+            let syncs = db.sync_count();
+            assert_eq!(log.create_events(&events, &shapes.owner).unwrap(), expected);
+            assert_eq!(db.sync_count(), syncs + 1);
+            drop((log, db));
+            let reopened = Oplog::with_storage(place.store());
+            assert_eq!(shapes.views(&reopened), shapes.views(&single));
+            for op in &expected {
+                let meta = reopened.storage().get_meta(&op.id).unwrap();
+                assert_eq!(meta, single.storage().get_meta(&op.id).unwrap());
+            }
+        });
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let log = shapes.log(DatabaseStorage::open(dir.path()).unwrap());
-        let attempts = log.storage().counters().transaction_attempts;
-        let ops = log.create_events(&events, &shapes.owner).unwrap();
-        assert_eq!(ops, expected);
-        let after = log.storage().counters().transaction_attempts;
-        assert_eq!(after - attempts, 1);
-        drop(log);
-
-        let reopened = Oplog::with_storage(DatabaseStorage::open(dir.path()).unwrap());
-        assert_eq!(shapes.views(&reopened), shapes.views(&single));
+    /// Only a store whose commits wait for a real disk sync says that sharing them helps.
+    #[test]
+    fn sharing_follows_syncs() {
+        each_database(|place| {
+            let db = place.database();
+            let cheap = db.strengths().cheap_syncs;
+            let shares = |durability| {
+                let storage = DatabaseStorage::from_database_durability(db.clone(), durability);
+                storage.unwrap().shares_syncs()
+            };
+            assert!(!shares(Durability::Buffer));
+            assert_eq!(shares(Durability::SyncData), !cheap);
+            assert_eq!(shares(Durability::SyncAll), !cheap);
+        });
     }
 }

@@ -1566,6 +1566,18 @@ impl Storage for DatabaseStorage {
     fn put_admitted_batch(&self, batch: AdmittedBatch) -> Result<()> {
         self.transaction_once(|tx| self.tx_admit_batch(tx, &batch))
     }
+    fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        self.transaction_once(|tx| {
+            let mut batches = batches.iter();
+            batches.try_for_each(|batch| self.tx_admit_batch(tx, batch))
+        })
+    }
+    fn shares_syncs(&self) -> bool {
+        self.durability != Durability::Buffer && !self.db.strengths().cheap_syncs
+    }
 
     fn reset_topic_and_admit(
         &self,

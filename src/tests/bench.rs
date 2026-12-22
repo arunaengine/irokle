@@ -507,35 +507,25 @@ fn append_bound<S: Storage>(log: &Oplog<S>, owner: &Ed25519Signer, event: BoundE
         .unwrap();
 }
 
-/// 512 events on 64 topics, one by one or through one joint call. A store that refuses the
-/// joint call takes one call per topic, which `calls` shows.
+/// 512 events on 64 topics, one by one or through one joint call.
 fn publish_topics<S: Storage + PayloadReads>(storage: Counting<S>, joint: bool) -> Sample {
     let owner = signer(14);
     let log = Oplog::with_storage(storage.clone());
     let events = bound_events(&log, &owner, 64, 512);
     let attempts = storage.inner.transaction_attempts();
     let started = Instant::now();
-    let mut calls = 1;
-    if !joint {
-        calls = events.len() as u64;
+    if joint {
+        log.create_events(&events, &owner).unwrap();
+    } else {
         for event in events {
             append_bound(&log, &owner, event);
-        }
-    } else if log.create_events(&events, &owner).is_err() {
-        let mut topics = BTreeMap::<TopicId, Vec<BoundEvent>>::new();
-        for event in events {
-            topics.entry(event.topic_id).or_default().push(event);
-        }
-        calls = topics.len() as u64;
-        for events in topics.values() {
-            log.create_events(events, &owner).unwrap();
         }
     }
     let ms = millis(started);
     let attempts = storage.inner.transaction_attempts() - attempts;
     Sample {
         ms,
-        counters: vec![("calls", calls), ("tx_attempts", attempts)],
+        counters: vec![("tx_attempts", attempts)],
     }
 }
 
@@ -571,14 +561,30 @@ fn publish_threads<S: Storage + PayloadReads>(storage: Counting<S>) -> Sample {
 #[test]
 #[ignore = "measurement, run explicitly"]
 fn topics_publish() {
-    for joint in [false, true] {
-        let params = format!("ops=512 topics=64 joint={joint}");
-        each_backend(
-            "publish_topics",
-            &params,
-            |s| publish_topics(s, joint),
-            |s| publish_topics(s, joint),
-        );
+    let mut modes = vec![commonstorage::Durability::Buffer, persist_mode()];
+    modes.dedup();
+    for (kind, mode) in built_kinds()
+        .into_iter()
+        .flat_map(|kind| modes.iter().map(move |mode| (kind, *mode)))
+    {
+        // Both ways take turns, so a busy machine slows them alike.
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..9 {
+            for (joint, samples) in [false, true].into_iter().zip(&mut samples) {
+                let folder = tempfile::tempdir().unwrap();
+                let db = commonstorage::Database::open(kind, folder.path(), Default::default());
+                let storage = DatabaseStorage::from_database_durability(db.unwrap(), mode);
+                samples.push(publish_topics(Counting::new(storage.unwrap()), joint));
+            }
+        }
+        for (joint, samples) in [false, true].into_iter().zip(samples) {
+            let params = format!("ops=512 topics=64 joint={joint}");
+            report(
+                "publish_topics",
+                &format!("database={kind} durability={mode:?} {params}"),
+                samples,
+            );
+        }
     }
 }
 
