@@ -1777,7 +1777,7 @@ async fn pull_fills_hole(bob_fjall: bool) {
         {
             let dir = tempfile::tempdir().unwrap();
             let bob = builder
-                .with_fjall_path(dir.path())
+                .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
                 .unwrap()
                 .with_net(bob_endpoint)
                 .build()
@@ -1809,7 +1809,7 @@ mod fjall {
             .unwrap();
         let irokle = Irokle::builder()
             .with_net(endpoint)
-            .with_fjall_path(dir.path())
+            .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
             .unwrap()
             .without_auto_accept()
             .build()
@@ -1836,7 +1836,7 @@ mod fjall {
             let alice = Irokle::builder()
                 .with_net(alice_endpoint)
                 .with_write_concern(WriteConcern::AsyncReplication)
-                .with_fjall_path(dir.path())
+                .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
                 .unwrap()
                 .without_auto_accept()
                 .build()
@@ -1853,7 +1853,7 @@ mod fjall {
             (topic.id(), genesis.id)
         };
 
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let obligations = storage.sync_obligations(&bob_peer, &topic_id).unwrap();
         assert!(
             obligation_covers(&storage, &obligations, &genesis_id),
@@ -1864,7 +1864,7 @@ mod fjall {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publishes_coalesce() {
         let dir = tempfile::tempdir().unwrap();
-        assert_publishes_coalesce(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+        assert_publishes_coalesce(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

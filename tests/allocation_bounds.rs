@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub use irokle::{Error, FjallStorage, Op, OpId, Result, TopicPayload, ids};
+pub use irokle::{DatabaseStorage, Error, Op, OpId, Result, TopicPayload, ids};
 
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 

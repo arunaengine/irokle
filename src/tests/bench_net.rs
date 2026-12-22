@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iroh::address_lookup::memory::MemoryLookup;
 
 use crate::IrokleBuilder;
-use crate::storage::FjallStorage;
+use crate::storage::DatabaseStorage;
 use crate::sync::SyncData;
 use crate::tests::support::*;
 
@@ -34,12 +34,12 @@ impl Store for MemoryStorage {
     }
 }
 
-impl Store for FjallStorage {
+impl Store for DatabaseStorage {
     const NAME: &'static str = "fjall";
     fn builder(dir: &Path, name: &str) -> IrokleBuilder<Self> {
-        Irokle::builder()
-            .with_fjall_path_and_persist_mode(dir.join(name), crate::tests::bench::persist_mode())
-            .unwrap()
+        Irokle::builder().with_storage(
+            Self::open_durability(dir.join(name), crate::tests::bench::persist_mode()).unwrap(),
+        )
     }
     fn attempts(&self) -> Option<u64> {
         Some(self.counters().transaction_attempts)
@@ -315,12 +315,12 @@ async fn many_topics<S: Store>(topics: usize, ops: usize) -> Run {
 #[ignore = "measurement, run explicitly"]
 async fn small_topics_sync() {
     for topics in [256, 1024] {
-        for name in [MemoryStorage::NAME, FjallStorage::NAME] {
+        for name in [MemoryStorage::NAME, DatabaseStorage::NAME] {
             let mut runs = Vec::new();
             for _ in 0..REPS {
                 runs.push(match name {
                     "memory" => many_topics::<MemoryStorage>(topics, 8).await,
-                    _ => many_topics::<FjallStorage>(topics, 8).await,
+                    _ => many_topics::<DatabaseStorage>(topics, 8).await,
                 });
             }
             report(
@@ -407,12 +407,12 @@ async fn large_payload_pull() {
     // Fresh keys sign every run's notes, so the parameters identify the fixture.
     let identity = blake3::hash(b"ops=64 op_bytes=1048576");
     eprintln!("bench_fixture name=large_payload blake3={identity}");
-    for name in [MemoryStorage::NAME, FjallStorage::NAME] {
+    for name in [MemoryStorage::NAME, DatabaseStorage::NAME] {
         let mut runs = Vec::new();
         for _ in 0..REPS {
             runs.push(match name {
                 "memory" => large_payloads::<MemoryStorage>(64, 1 << 20).await,
-                _ => large_payloads::<FjallStorage>(64, 1 << 20).await,
+                _ => large_payloads::<DatabaseStorage>(64, 1 << 20).await,
             });
         }
         let params = format!("backend={name} ops=64 op_bytes=1048576");
@@ -730,7 +730,7 @@ async fn slow_control(ops: usize) -> Run {
         .with_write_concern(WriteConcern::Local)
         .build()
         .unwrap();
-    let storage = FjallStorage::open_with_persist_mode(
+    let storage = DatabaseStorage::open_durability(
         dir.path().join("bob"),
         crate::tests::bench::persist_mode(),
     )

@@ -5,7 +5,7 @@
 use crate::tests::support::*;
 
 use crate::oplog::Oplog;
-use crate::storage::FjallStorage;
+use crate::storage::DatabaseStorage;
 
 const WRITERS: usize = 40;
 
@@ -108,7 +108,7 @@ fn fjall_clocks_match() {
     let (topic_id, ops) = random_graph(240);
     let memory = MemoryStorage::new();
     let dir = tempfile::tempdir().unwrap();
-    let fjall = FjallStorage::open(dir.path()).unwrap();
+    let fjall = DatabaseStorage::open(dir.path()).unwrap();
     // Reversed batches wait for their dependencies before they admit.
     let mut draw = Draw(7);
     let mut batches = Vec::new();
@@ -139,24 +139,22 @@ fn fjall_clocks_match() {
     drop(fjall);
 
     let nodes = || {
-        let db = fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
+        let db = open_database(dir.path());
         let records = db
-            .keyspace("records", fjall::KeyspaceCreateOptions::default)
+            .keyspace("records", commonstorage::KeyspaceOptions::default())
             .unwrap();
         let prefix = [b"cn".as_slice(), topic_id.as_ref()].concat();
-        fjall::Readable::prefix(&db.read_tx(), &records, prefix).count()
+        commonstorage::Readable::prefix(&db.snapshot(), &records, prefix).count()
     };
     assert!(nodes() > 0, "large clocks are stored as nodes");
-    let fjall = FjallStorage::open(dir.path()).unwrap();
+    let fjall = DatabaseStorage::open(dir.path()).unwrap();
     assert_same_metas(&memory, &fjall, &ops);
     assert_eq!(fjall.reset_topic(&topic_id).unwrap(), ops.len());
     assert!(fjall.get_meta(&ops[1].id).unwrap().is_none());
     drop(fjall);
     assert_eq!(nodes(), 0);
 
-    let fjall = FjallStorage::open(dir.path()).unwrap();
+    let fjall = DatabaseStorage::open(dir.path()).unwrap();
     Oplog::with_storage(fjall.clone())
         .receive_ops(ops.clone())
         .unwrap();

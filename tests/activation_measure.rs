@@ -4,7 +4,7 @@
 use irokle::oplog::Oplog;
 use irokle::storage::{AdmissionEffects, Storage};
 use irokle::{
-    Ed25519Signer, Event, EventEnvelope, FjallStorage, MemoryStorage, Op, OpBody, Signer,
+    DatabaseStorage, Ed25519Signer, Event, EventEnvelope, MemoryStorage, Op, OpBody, Signer,
     TopicGenesis, TopicId, TopicPayload, actor_id_for,
 };
 use serde::{Deserialize, Serialize};
@@ -83,8 +83,8 @@ fn fixture(actors: usize, count: usize) -> (TopicId, Vec<Op>) {
 #[ignore = "paired release measurement, run explicitly"]
 fn activation_costs() {
     let persist_mode = match std::env::var("IROKLE_BENCH_PERSIST").as_deref() {
-        Ok("buffer") => fjall::PersistMode::Buffer,
-        Ok("sync_all") | Err(std::env::VarError::NotPresent) => fjall::PersistMode::SyncAll,
+        Ok("buffer") => commonstorage::Durability::Buffer,
+        Ok("sync_all") | Err(std::env::VarError::NotPresent) => commonstorage::Durability::SyncAll,
         _ => panic!("invalid measurement persist mode"),
     };
     let actors = std::env::var("ACTIVATION_ACTORS").unwrap().parse().unwrap();
@@ -97,10 +97,13 @@ fn activation_costs() {
         reference.receive_ops(batch.to_vec()).unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .open()
-        .unwrap();
-    let storage = FjallStorage::from_database_with_persist_mode(db.clone(), persist_mode).unwrap();
+    let db = commonstorage::Database::open(
+        commonstorage::DatabaseKind::default(),
+        dir.path(),
+        commonstorage::OpenOptions::new(),
+    )
+    .unwrap();
+    let storage = DatabaseStorage::from_database_durability(db.clone(), persist_mode).unwrap();
     let session = storage
         .open_provisional(ops[0].signed.body.author, topic, ops[0].id, 1000)
         .unwrap();
@@ -111,10 +114,10 @@ fn activation_costs() {
     }
     let state = view.topic_state(&topic).unwrap().unwrap();
     let slot = db
-        .keyspace("bootstrap-0", fjall::KeyspaceCreateOptions::default)
+        .keyspace("bootstrap-0", commonstorage::KeyspaceOptions::default())
         .unwrap();
     let prefix = [b"cn".as_slice(), topic.as_ref()].concat();
-    let nodes = fjall::Readable::prefix(&db.read_tx(), &slot, prefix).count();
+    let nodes = commonstorage::Readable::prefix(&db.snapshot(), &slot, prefix).count();
     let before = storage.counters();
     let mut profile = std::env::var_os("ACTIVATION_PROFILE").map(|path| {
         let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();

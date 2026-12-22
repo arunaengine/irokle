@@ -8,7 +8,7 @@
 use irokle::oplog::topological;
 use irokle::storage::Storage;
 use irokle::{
-    Ed25519Signer, FjallStorage, Irokle, NodeConfig, Op, PeerId, Signer, TopicConfig, TopicId,
+    DatabaseStorage, Ed25519Signer, Irokle, NodeConfig, Op, PeerId, Signer, TopicConfig, TopicId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +91,7 @@ fn fjall_staging_churn() {
         .map(|index| history(40 + index, 1_500, reader))
         .collect::<Vec<_>>();
     let dir = tempfile::tempdir().unwrap();
-    let storage = FjallStorage::open(dir.path()).unwrap();
+    let storage = DatabaseStorage::open(dir.path()).unwrap();
     let started = std::time::Instant::now();
     let cycles = std::env::var("CHURN_CYCLES").map_or(200, |cycles| cycles.parse().unwrap());
     for cycle in 0..cycles {
@@ -128,6 +128,6 @@ fn fjall_staging_churn() {
     }
     drop(storage);
     println!("closed directory_bytes={}", directory_bytes(dir.path()));
-    drop(FjallStorage::open(dir.path()).unwrap());
+    drop(DatabaseStorage::open(dir.path()).unwrap());
     println!("reopened directory_bytes={}", directory_bytes(dir.path()));
 }

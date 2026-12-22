@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use crate::oplog::Oplog;
 use crate::storage::{
-    AdmissionEffects, AdmittedBatch, FjallStorage, OpMeta, PeerAck, SnapshotRead, SyncObligation,
-    SyncStatusUpdate, TopicState, TopicView,
+    AdmissionEffects, AdmittedBatch, DatabaseStorage, OpMeta, PeerAck, SnapshotRead,
+    SyncObligation, SyncStatusUpdate, TopicState, TopicView,
 };
 use crate::sync::{PageBudget, SyncData, SyncEngine};
 use crate::tests::support::*;
@@ -16,10 +16,10 @@ use crate::{EvictionKey, SyncPeerStatus, TopicEviction, TopicInfo};
 
 const REPS: usize = 3;
 
-pub(super) fn persist_mode() -> fjall::PersistMode {
+pub(super) fn persist_mode() -> commonstorage::Durability {
     match std::env::var("IROKLE_BENCH_PERSIST").as_deref() {
-        Ok("buffer") => fjall::PersistMode::Buffer,
-        Ok("sync_all") | Err(std::env::VarError::NotPresent) => fjall::PersistMode::SyncAll,
+        Ok("buffer") => commonstorage::Durability::Buffer,
+        Ok("sync_all") | Err(std::env::VarError::NotPresent) => commonstorage::Durability::SyncAll,
         _ => panic!("invalid measurement persist mode"),
     }
 }
@@ -202,7 +202,7 @@ impl PayloadReads for MemoryStorage {
     }
 }
 
-impl PayloadReads for FjallStorage {
+impl PayloadReads for DatabaseStorage {
     fn read_counts(&self) -> [u64; 3] {
         let counts = self.counters();
         [counts.op_reads, counts.meta_reads, counts.index_reads]
@@ -246,7 +246,7 @@ impl Interval {
         #[cfg(unix)]
         let profile = std::env::var_os("IROKLE_BENCH_PROFILE").and_then(|path| {
             use std::io::{Read, Write};
-            let backend = if std::any::type_name::<S>().contains("FjallStorage") {
+            let backend = if std::any::type_name::<S>().contains("DatabaseStorage") {
                 "fjall"
             } else {
                 "memory"
@@ -328,7 +328,7 @@ fn report(name: &str, params: &str, samples: Vec<Sample>) {
 fn each_backend<F, G>(name: &str, params: &str, memory: F, fjall: G)
 where
     F: Fn(Counting<MemoryStorage>) -> Sample,
-    G: Fn(Counting<FjallStorage>) -> Sample,
+    G: Fn(Counting<DatabaseStorage>) -> Sample,
 {
     let samples = (0..REPS)
         .map(|_| memory(Counting::new(MemoryStorage::new())))
@@ -338,7 +338,7 @@ where
         .map(|_| {
             let dir = tempfile::tempdir().unwrap();
             fjall(Counting::new(
-                FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+                DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
             ))
         })
         .collect();
@@ -681,7 +681,7 @@ fn steady_catch_up() {
     report("steady_page", &format!("backend=memory {params}"), samples);
     let dir = tempfile::tempdir().unwrap();
     let samples = steady_page(Counting::new(
-        FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+        DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
     ));
     report("steady_page", &format!("backend=fjall {params}"), samples);
 }
@@ -749,7 +749,7 @@ fn membership_projection() {
     report("projection_warm", &format!("backend=memory {params}"), warm);
     let dir = tempfile::tempdir().unwrap();
     let (cold, warm) = projection(Counting::new(
-        FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+        DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
     ));
     report("projection_cold", &format!("backend=fjall {params}"), cold);
     report("projection_warm", &format!("backend=fjall {params}"), warm);
@@ -931,7 +931,7 @@ fn staged_history() {
             let dir = tempfile::tempdir().unwrap();
             staged_fragments(
                 Counting::new(
-                    FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+                    DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
                 ),
                 len,
             )
@@ -1059,7 +1059,7 @@ fn bounded_page<S: Storage + PayloadReads>(
     } else {
         "wide_dependencies"
     };
-    let backend = if std::any::type_name::<S>().contains("FjallStorage") {
+    let backend = if std::any::type_name::<S>().contains("DatabaseStorage") {
         "fjall"
     } else {
         "memory"
@@ -1223,7 +1223,7 @@ fn bounded_backends(repair: bool, informed: bool) {
         .map(|rep| {
             let directory = tempfile::tempdir().unwrap();
             let storage =
-                FjallStorage::open_with_persist_mode(directory.path(), persist_mode()).unwrap();
+                DatabaseStorage::open_durability(directory.path(), persist_mode()).unwrap();
             bounded_page(Counting::new(storage), repair, informed, rep)
         })
         .collect();
@@ -1320,7 +1320,7 @@ fn integrity_costs() {
     let fjall = (0..REPS)
         .map(|_| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap();
+            let storage = DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap();
             integrity_round(Counting::new(storage))
         })
         .collect();
