@@ -350,6 +350,22 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         Ok(accepted)
     }
 
+    /// The batch that appends all of `ops`, whose signatures the caller checked, to the topic
+    /// at `state`. A topic that has moved on is a conflict the caller retries.
+    pub(super) fn append_batch(&self, ops: Vec<Op>, state: &TopicState) -> Result<AdmittedBatch> {
+        let ids = ops.iter().map(|op| op.id).collect();
+        let built = self
+            .build_batch(None, ops, &ids, false, None)?
+            .ok_or(Error::AdmissionConflict)?;
+        if let Some(dep) = built.pending.iter().find_map(|(_, deps)| deps.first()) {
+            return Err(Error::MissingDependency(*dep));
+        }
+        if built.accepted != ids || built.batch.expected_topic_state.as_ref() != Some(state) {
+            return Err(Error::AdmissionConflict);
+        }
+        Ok(built.batch)
+    }
+
     /// Validate `ops` against the stored topic, or against a fresh topic when
     /// `reset`, and build the batch admission would commit, without writing.
     fn build_batch(

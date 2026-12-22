@@ -20,7 +20,7 @@ pub use topic::{RawTopic, Topic};
 
 use crate::ActorClock;
 use crate::history::{DagQuery, HistoryCursor, HistoryOrder, ordered};
-use crate::oplog::{Oplog, subset_entries_in, topological_subset_entries};
+use crate::oplog::{BoundEvent, Oplog, subset_entries_in, topological_subset_entries};
 use crate::reducer::{EventRecord, HistoryEntry, HistoryPage};
 use crate::storage::{AdmissionEffects, OpMeta, StagedTopic, SyncObligation, TopicState};
 use crate::storage::{
@@ -880,6 +880,12 @@ impl<S: Storage> Irokle<S> {
         self.storage()
             .update_sync_status(&peer_id, &topic_id, &update)?;
         Ok(())
+    }
+
+    /// Appends events of many topics, signed by this node, in one transaction or not at all; see
+    /// [`Oplog::create_events`]. Like that call it schedules no replication.
+    pub fn create_events(&self, events: &[BoundEvent]) -> Result<Vec<Op>> {
+        self.oplog.create_events(events, &self.config.signer)
     }
 
     pub(crate) fn publish_event<E: Event>(
