@@ -155,6 +155,8 @@ Call `shutdown_iroh().await` during orderly shutdown. It closes the endpoint and
 
 Iroh-backed nodes run periodic bounded anti-entropy sync. Publishing with asynchronous replication records obligations for selected peers and wakes the same sync machinery. Failed attempts remain visible and are retried.
 
+`IrohNet::sync_topics_now` brings both sides to the same state. `IrohNet::push_topics_now` only brings a peer what this node wrote and asks for nothing back. Its first message carries the new operations together with a fingerprint of the state with them, so a peer that already holds what they depend on confirms them within one exchange. Received operations go on to other members at once, except to those the sender syncs with itself: these get `resync_initial_backoff` to hear from the sender first. `IrohNet::with_received_sink` tells an application which topics got operations from its own syncs, also from those in the background.
+
 ```rust
 let statuses = node.sync_status(topic_id)?;
 let counts = node.sync_state_counts(topic_id)?;
@@ -172,7 +174,7 @@ Durable Iroh nodes must reopen the same database path and reuse the same Iroh se
 
 `Irokle::create_events` appends events of many topics in one transaction or none of them. Each `BoundEvent` names the genesis its topic must still have, and the operations are the ones that single publishes would create. The call schedules no replication, so the caller starts the sync. A custom backend without `Storage::put_admitted_batches` refuses events of several topics.
 
-A `DatabaseStorage` that syncs its commits lets admissions that wait at the same time share one disk sync, and it admits the topics of one received stream together. An operation is on disk before anyone can read it.
+A `DatabaseStorage` admits the topics of one received stream in one transaction. A topic that is refused, conflicts or gets another genesis is left out and decided alone, so it undoes none of the others. A store that syncs its commits also lets admissions that wait at the same time share one disk sync. An operation is on disk before anyone can read it.
 
 `DatabaseStorage` holds the state, heads, clock and actor tips of busy topics in memory, at most 64 MiB and 4,096 topics. A commit marks the topics it changes before it is applied, and readers keep only what no commit touched since their snapshot, so a held row equals the stored one. `Irokle::recheck_topics` drops all of them, which finds damage from outside.
 
