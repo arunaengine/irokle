@@ -17,7 +17,7 @@ use crate::storage::{
     ack_covers, check_namespaces,
 };
 
-type Tx = crate::storage::pressure::Transaction;
+type Tx<'a> = crate::storage::pressure::Transaction<'a>;
 type Records = Keyspace;
 
 /// Namespace record, `bn<source><topic>`. No other key begins with `b`.
@@ -101,10 +101,14 @@ impl DatabaseStorage {
 
     /// The keyspace of `slot`.
     pub(super) fn slot_records(&self, slot: u32) -> Result<Records> {
-        Ok(self.db.keyspace(
-            &format!("bootstrap-{slot}"),
-            super::store::records_options(),
-        )?)
+        let mut slots = (self.slots.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(records) = slots.get(&slot) {
+            return Ok(records.clone());
+        }
+        let name = format!("{}bootstrap-{slot}", self.prefix);
+        let records = (self.db).keyspace(&name, super::store::records_options())?;
+        slots.insert(slot, records.clone());
+        Ok(records)
     }
 
     fn current_record(&self, provisional: &ProvisionalTopic) -> Result<Option<NamespaceRecord>> {

@@ -32,7 +32,11 @@ use crate::storage::{
 #[derive(Clone)]
 pub struct DatabaseStorage {
     pub(super) db: Database,
+    /// What the names of this store's keyspaces begin with; empty in a database of its own.
+    pub(super) prefix: std::sync::Arc<str>,
     pub(super) records: Keyspace,
+    /// Keyspaces of the provisional namespaces that were opened so far.
+    pub(super) slots: std::sync::Arc<std::sync::Mutex<BTreeMap<u32, Keyspace>>>,
     durability: Durability,
     pressure: std::sync::Arc<Pressure>,
     pub(super) counters: std::sync::Arc<StorageCounters>,
@@ -273,7 +277,7 @@ impl DatabaseStorage {
     /// Build storage from an existing database with an explicit
     /// transaction durability.
     pub fn from_database_durability(db: Database, durability: Durability) -> Result<Self> {
-        Self::from_database_policy(db, durability, None)
+        Self::from_database_policy(db, "", durability, None)
     }
 
     /// Install pressure admission before creating or migrating Irokle records.
@@ -282,7 +286,7 @@ impl DatabaseStorage {
         pressure: crate::storage::StoragePressure,
     ) -> Result<Self> {
         let db = open_folder(path.as_ref())?;
-        Self::from_database_policy(db, Durability::SyncAll, Some(pressure))
+        Self::from_database_policy(db, "", Durability::SyncAll, Some(pressure))
     }
 
     /// Use caller-managed database allocation with pressure admission during migration.
@@ -290,15 +294,28 @@ impl DatabaseStorage {
         db: Database,
         pressure: crate::storage::StoragePressure,
     ) -> Result<Self> {
-        Self::from_database_policy(db, Durability::SyncAll, Some(pressure))
+        Self::from_database_policy(db, "", Durability::SyncAll, Some(pressure))
+    }
+
+    /// Opens the store in a database whose owner keeps other rows there too. The names of its
+    /// keyspaces begin with `prefix`, and `durability` is what the owner asks of its commits;
+    /// records that are learned again still wait for no sync. The database needs transactions.
+    pub fn open_shared(
+        db: Database,
+        prefix: &str,
+        durability: Durability,
+        pressure: crate::storage::StoragePressure,
+    ) -> Result<Self> {
+        Self::from_database_policy(db, prefix, durability, Some(pressure))
     }
 
     fn from_database_policy(
         db: Database,
+        prefix: &str,
         durability: Durability,
         policy: Option<crate::storage::StoragePressure>,
     ) -> Result<Self> {
-        let records = db.keyspace("records", records_options())?;
+        let records = db.keyspace(&format!("{prefix}records"), records_options())?;
         let pressure = Pressure::shared(&db)?;
         let cache = Some(TopicCache::shared(db.id(), records.name()));
         let statuses = Some(StatusBook::shared(&db, &records));
@@ -306,7 +323,9 @@ impl DatabaseStorage {
             pressure.configure(policy)?;
         }
         let storage = Self {
+            prefix: prefix.into(),
             records,
+            slots: Default::default(),
             pressure,
             db,
             durability,
@@ -334,7 +353,9 @@ impl DatabaseStorage {
     pub(super) fn namespace_view(&self, records: Keyspace, fence: Fence) -> Self {
         Self {
             db: self.db.clone(),
+            prefix: self.prefix.clone(),
             records,
+            slots: self.slots.clone(),
             durability: self.durability,
             pressure: std::sync::Arc::clone(&self.pressure),
             counters: std::sync::Arc::clone(&self.counters),
@@ -705,7 +726,9 @@ impl DatabaseStorage {
         let cache = Some(TopicCache::shared(db.id(), records.name()));
         let statuses = Some(StatusBook::shared(&db, &records));
         let storage = Self {
+            prefix: "".into(),
             records,
+            slots: Default::default(),
             pressure,
             db,
             durability: Durability::SyncAll,
@@ -744,15 +767,42 @@ impl DatabaseStorage {
         Ok(usage)
     }
 
-    fn begin_write(&self, recovery: bool, durability: Durability) -> Result<Transaction> {
-        let reservation = self.pressure.begin(recovery, || {
-            // Compaction may rewrite the whole database. Rows changed in place only grow the log.
+    /// The database this store lives in, for transactions that rows of the caller join.
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Bytes on disk of this store's rows alone, as far as the database can tell them apart.
+    fn own_bytes(&self) -> u64 {
+        let slots = (self.slots.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = slots.values().map(Keyspace::disk_bytes);
+        slots.fold(self.records.disk_bytes(), u64::saturating_add)
+    }
+
+    /// How durable this store asks a commit with an admission to be.
+    pub(crate) fn admission_durability(&self) -> Durability {
+        self.durability
+    }
+
+    /// Reserves room for the buffers and the growth of one write transaction.
+    pub(super) fn reserve(&self, recovery: bool) -> Result<Reservation> {
+        self.pressure.begin(recovery, || {
+            // Compaction may rewrite all rows of a keyspace. Rows changed in place only grow the
+            // log. In a shared database the owner looks after the room for its other rows.
             let growth = match self.db.strengths().deletes_in_place {
                 true => self.db.journal_bytes()?,
-                false => self.db.disk_bytes()?,
+                false if self.prefix.is_empty() => self.db.disk_bytes()?,
+                false => self.own_bytes(),
             };
             Ok((growth, self.db.buffer_bytes()))
-        })?;
+        })
+    }
+
+    fn begin_write(&self, recovery: bool, durability: Durability) -> Result<Transaction<'static>> {
+        if self.within.is_some() {
+            return Err(Error::Storage("a view of a transaction only reads".into()));
+        }
+        let reservation = self.reserve(recovery)?;
         let inner = self
             .db
             .transaction()
