@@ -199,7 +199,7 @@ struct LegacyPeerStatus {
 }
 
 /// Decode a status record in the current or the earlier layout.
-fn decode_status(bytes: &[u8]) -> Result<SyncPeerStatus> {
+pub(super) fn decode_status(bytes: &[u8]) -> Result<SyncPeerStatus> {
     if let Ok(status) = postcard::from_bytes(bytes) {
         return Ok(status);
     }
@@ -802,7 +802,11 @@ impl DatabaseStorage {
                     self.hook(Hook::NamespaceCommit)?;
                     result
                 }
-                None => f(&mut tx)?,
+                None => {
+                    let result = f(&mut tx)?;
+                    self.tx_add_statuses(&mut tx);
+                    result
+                }
             };
             match tx.commit()? {
                 true => return Ok(result),
@@ -825,7 +829,11 @@ impl DatabaseStorage {
                 self.hook(Hook::NamespaceCommit)?;
                 result
             }
-            None => f(&mut tx)?,
+            None => {
+                let result = f(&mut tx)?;
+                self.tx_add_statuses(&mut tx);
+                result
+            }
         };
         self.hooks.race(&self.db, &self.records)?;
         match tx.commit()? {
@@ -2240,13 +2248,7 @@ impl Storage for DatabaseStorage {
     }
 
     fn put_sync_status(&self, status: SyncPeerStatus) -> Result<()> {
-        let key = [
-            b"ss".as_slice(),
-            status.topic_id.as_ref(),
-            status.peer_id.as_ref(),
-        ]
-        .concat();
-        self.transaction_relearned(|tx| tx.put(&self.records, &key, &status))
+        self.replace_status(status)
     }
 
     fn update_sync_status(
@@ -2255,18 +2257,22 @@ impl Storage for DatabaseStorage {
         topic_id: &TopicId,
         update: &SyncStatusUpdate,
     ) -> Result<SyncPeerStatus> {
-        let key = [b"ss".as_slice(), topic_id.as_ref(), peer_id.as_ref()].concat();
-        self.transaction_relearned(|tx| {
-            let mut status = Readable::get(tx, &self.records, key.as_slice())?
-                .map(|bytes| decode_status(bytes.as_ref()))
-                .transpose()?
-                .unwrap_or_else(|| new_peer_status(*peer_id, *topic_id));
-            // A rejected update leaves no record behind for a peer that had none.
-            if apply_status_update(&mut status, update) {
-                Self::tx_put(tx, &self.records, key.as_slice(), &status)?;
-            }
-            Ok(status)
-        })
+        self.update_status((*topic_id, *peer_id), update)
+    }
+
+    fn save_statuses(&self) -> Result<()> {
+        self.store_statuses()
+    }
+
+    fn forget_rows(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
+    }
+
+    fn statuses_due(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.statuses.as_ref().is_some_and(|book| book.is_due(now))
     }
 
     fn topic_obligation_counts(&self, topic_id: &TopicId) -> Result<BTreeMap<PeerId, usize>> {
@@ -2311,14 +2317,7 @@ impl Storage for DatabaseStorage {
     }
 
     fn sync_statuses(&self, topic_id: &TopicId) -> Result<Vec<SyncPeerStatus>> {
-        let prefix = [b"ss".as_slice(), topic_id.as_ref()].concat();
-        let mut out = Vec::new();
-        let read_tx = self.snapshot()?;
-        for item in Readable::prefix(&read_tx, &self.records, prefix) {
-            let value = item.value()?;
-            out.push(decode_status(value.as_ref())?);
-        }
-        Ok(out)
+        self.read_statuses(topic_id)
     }
 
     fn reset_topic(&self, topic_id: &TopicId) -> Result<usize> {

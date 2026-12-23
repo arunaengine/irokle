@@ -339,6 +339,18 @@ pub trait Storage: Clone + Send + Sync + 'static {
         update: &SyncStatusUpdate,
     ) -> Result<SyncPeerStatus>;
     fn sync_statuses(&self, topic_id: &TopicId) -> Result<Vec<SyncPeerStatus>>;
+    /// Stores the statuses that a backend still holds in memory. It may keep the newest there for
+    /// a short time, since they only report attempts and a crash loses no owed or proven work.
+    fn save_statuses(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Drops rows that a backend holds in memory, so that the next reads find what changed
+    /// outside Irokle.
+    fn forget_rows(&self) {}
+    /// Whether held statuses have waited long enough for a commit of their own.
+    fn statuses_due(&self) -> bool {
+        false
+    }
     /// How many obligation records each peer holds for `topic_id`. Reports read
     /// this instead of every stored obligation; a record count is a count of
     /// outstanding targets, not of missing operations.

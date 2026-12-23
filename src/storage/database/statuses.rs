@@ -321,3 +321,132 @@ impl Drop for StatusBook {
     }
 }
 
+impl DatabaseStorage {
+    pub(in crate::storage) fn update_status(
+        &self,
+        key: StatusKey,
+        update: &SyncStatusUpdate,
+    ) -> Result<SyncPeerStatus> {
+        let Some(book) = &self.statuses else {
+            return self.transaction_relearned(|tx| {
+                let mut status = Readable::get(tx, &self.records, status_key(&key))?
+                    .map(|bytes| decode_status(bytes.as_ref()))
+                    .transpose()?
+                    .unwrap_or_else(|| new_peer_status(key.1, key.0));
+                if apply_status_update(&mut status, update) {
+                    Self::tx_put(tx, &self.records, status_key(&key), &status)?;
+                }
+                Ok(status)
+            });
+        };
+        let status = loop {
+            if let Some(status) = book.apply(&key, update) {
+                break status;
+            }
+            let removals = book.removals();
+            let stored = Readable::get(&self.snapshot()?, &self.records, status_key(&key))?
+                .map(|bytes| decode_status(bytes.as_ref()))
+                .transpose()?;
+            if let Some(status) = book.load(&key, removals, stored, update) {
+                break status;
+            }
+        };
+        self.save_due()?;
+        Ok(status)
+    }
+
+    pub(in crate::storage) fn replace_status(&self, status: SyncPeerStatus) -> Result<()> {
+        match &self.statuses {
+            Some(book) => {
+                book.replace(status);
+                self.save_due()
+            }
+            None => self.transaction_relearned(|tx| {
+                let key = status_key(&(status.topic_id, status.peer_id));
+                Self::tx_put(tx, &self.records, key, &status)
+            }),
+        }
+    }
+
+    fn save_due(&self) -> Result<()> {
+        match &self.statuses {
+            Some(book) if book.is_due(Instant::now()) => self.store_statuses(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stores every changed status in commits of their own.
+    pub(in crate::storage) fn store_statuses(&self) -> Result<()> {
+        let until = Instant::now();
+        while self.transaction_relearned(|tx| self.tx_carry_statuses(tx, SAVED, until))? == SAVED {}
+        Ok(())
+    }
+
+    /// Lets the commit of `tx` take changed statuses along, if it writes anything itself.
+    pub(in crate::storage) fn tx_add_statuses(&self, tx: &mut Transaction) {
+        if tx.is_empty() || tx.carries_statuses() {
+            return;
+        }
+        // A part of them may be staged after an error. That is stored too, and once more later.
+        let Some(until) = Instant::now().checked_sub(MIN_WAIT) else {
+            return;
+        };
+        if let Err(error) = self.tx_carry_statuses(tx, CARRIED, until) {
+            // They are in the way of nothing else and wait for the next commit.
+            tracing::debug!(%error, "peer statuses wait for another commit");
+        }
+    }
+
+    fn tx_carry_statuses(
+        &self,
+        tx: &mut Transaction,
+        limit: usize,
+        until: Instant,
+    ) -> Result<usize> {
+        let Some(book) = &self.statuses else {
+            return Ok(0);
+        };
+        let (carried, statuses) = book.take_unsaved(limit, until, tx.removed_statuses());
+        let count = statuses.len();
+        for status in statuses {
+            let key = status_key(&(status.topic_id, status.peer_id));
+            let epoch = Self::key_id(TOPIC_EPOCH_PREFIX, &status.topic_id);
+            // A commit that removes the status or resets its topic voids this one.
+            Readable::contains_key(tx, &self.records, &key)?;
+            Readable::contains_key(tx, &self.records, &epoch)?;
+            Self::tx_put(tx, &self.records, key, &status)?;
+        }
+        tx.carry_statuses(carried);
+        Ok(count)
+    }
+
+    /// The statuses of `topic_id`, stored ones as far as none is held.
+    pub(in crate::storage) fn read_statuses(
+        &self,
+        topic_id: &TopicId,
+    ) -> Result<Vec<SyncPeerStatus>> {
+        let mut statuses = BTreeMap::new();
+        let (held, read_tx) = match &self.statuses {
+            Some(book) => {
+                // A status leaves the book only once it is stored, and none does meanwhile.
+                let book = book.lock();
+                let range = (*topic_id, PeerId::from_bytes([0; 32]))..;
+                let of_topic = book.held.range(range);
+                let of_topic = of_topic.take_while(|((id, _), _)| id == topic_id);
+                let held = of_topic.map(|((_, peer_id), held)| (*peer_id, held.status.clone()));
+                (held.collect::<Vec<_>>(), self.snapshot()?)
+            }
+            None => (Vec::new(), self.snapshot()?),
+        };
+        for item in Readable::prefix(&read_tx, &self.records, Self::key_id(b"ss", topic_id)) {
+            let status = decode_status(item.value()?.as_ref())?;
+            statuses.insert(status.peer_id, status);
+        }
+        statuses.extend(held);
+        Ok(statuses.into_values().collect())
+    }
+}
+
+#[cfg(test)]
+#[path = "statuses_tests.rs"]
+mod tests;
