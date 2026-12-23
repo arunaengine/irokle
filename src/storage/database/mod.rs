@@ -4,6 +4,9 @@ pub(super) mod cache;
 mod group;
 mod pending;
 mod provisional;
+mod rows;
+mod staged;
+pub(super) mod statuses;
 mod store;
 
 pub use store::DatabaseStorage;

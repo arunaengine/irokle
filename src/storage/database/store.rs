@@ -15,6 +15,7 @@ use crate::{
 };
 
 use crate::storage::MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS;
+use crate::storage::database::cache::TopicCache;
 use crate::storage::database::group::CommitGroup;
 use crate::storage::database::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
 use crate::storage::pressure::{Pressure, Transaction};
@@ -167,7 +168,7 @@ const OBLIGATION_KEY_LEN: usize = 2 + TopicId::LEN + PeerId::LEN + 1;
 const PENDING_OP_PREFIX: &[u8] = b"po";
 /// Destructive data epoch per topic, keyed on `ep<topic id>`. A reset keeps
 /// and advances it.
-const TOPIC_EPOCH_PREFIX: &[u8] = b"ep";
+pub(super) const TOPIC_EPOCH_PREFIX: &[u8] = b"ep";
 /// The durable attempt epoch, one `u64` under exactly this key.
 const ATTEMPT_EPOCH_KEY: &[u8] = b"ae";
 
@@ -281,6 +282,8 @@ impl DatabaseStorage {
     ) -> Result<Self> {
         let records = db.keyspace("records", records_options())?;
         let pressure = Pressure::shared(&db)?;
+        let cache = Some(TopicCache::shared(db.id(), records.name()));
+        let statuses = Some(StatusBook::shared(&db, &records));
         if let Some(policy) = policy {
             pressure.configure(policy)?;
         }
@@ -293,6 +296,9 @@ impl DatabaseStorage {
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            cache,
+            statuses,
+            within: None,
             group: Default::default(),
             hooks: TestHooks::default(),
         };
@@ -317,6 +323,9 @@ impl DatabaseStorage {
             limits: self.limits,
             namespace: Some(fence),
             clocks: std::sync::Arc::clone(&self.clocks),
+            cache: None,
+            statuses: None,
+            within: None,
             group: Default::default(),
             hooks: self.hooks.view(),
         }
@@ -353,9 +362,16 @@ impl DatabaseStorage {
     /// Whether records of `topic_id` are visible. The main store shows a topic
     /// only once its state is installed, so copies of an unfinished activation
     /// stay hidden.
-    fn shown(&self, tx: &impl Readable, topic_id: &TopicId) -> Result<bool> {
+    fn shown(&self, (stamp, tx): (u64, &impl Readable), topic_id: &TopicId) -> Result<bool> {
         Ok(self.namespace.is_some()
+            || self.rows_at((stamp, tx), topic_id)?.is_some()
             || Readable::contains_key(tx, &self.records, Self::key_id(b"ts", topic_id))?)
+    }
+
+    /// The held position and observed clock of a current head.
+    fn held_head(&self, id: &OpId) -> Option<(OpHeader, ActorClock)> {
+        let cache = self.cache.as_ref()?;
+        cache.head(id, cache.mark())
     }
 
     /// Work this store and its clones performed so far.
@@ -367,6 +383,11 @@ impl DatabaseStorage {
     /// including collection capacity and weak node names; shared nodes count once.
     pub fn clock_cache_bytes(&self) -> usize {
         self.clocks.bytes()
+    }
+
+    /// Modeled bytes of the topic rows held in memory for this store and its other facades.
+    pub fn topic_cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |cache| cache.bytes())
     }
 
     /// Flush buffered transactions with the requested durability.
@@ -663,6 +684,8 @@ impl DatabaseStorage {
         let db = open_folder(path.as_ref())?;
         let records = db.keyspace("records", records_options())?;
         let pressure = Pressure::shared(&db)?;
+        let cache = Some(TopicCache::shared(db.id(), records.name()));
+        let statuses = Some(StatusBook::shared(&db, &records));
         let storage = Self {
             records,
             pressure,
@@ -672,6 +695,9 @@ impl DatabaseStorage {
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            cache,
+            statuses,
+            within: None,
             group: Default::default(),
             hooks: TestHooks::default(),
         };
@@ -1319,6 +1345,7 @@ impl DatabaseStorage {
             Ok(())
         })
         .expect("drop op record");
+        self.forget_rows();
     }
 
     /// Erase a stored metadata record, leaving the op and indexes behind.
@@ -1329,6 +1356,7 @@ impl DatabaseStorage {
             Ok(())
         })
         .expect("drop meta record");
+        self.forget_rows();
     }
 
     /// Store both records and the topic/child indexes while leaving heads and
@@ -1380,57 +1408,14 @@ impl DatabaseStorage {
         .expect("orphan op");
     }
 
-    /// The topic as one read sees it, see [`Storage::topic_view`].
-    fn read_topic_view(
+    /// Whether `peer_id` holds an obligation for `topic_id`.
+    pub(super) fn owes_work(
         tx: &impl Readable,
         records: &Keyspace,
         topic_id: &TopicId,
-        peer_id: Option<&PeerId>,
-    ) -> Result<Option<TopicView>> {
-        let Some(mut state) =
-            Self::tx_get::<TopicState>(tx, records, Self::key_id(b"ts", topic_id))?
-        else {
-            return Ok(None);
-        };
-        state.heads = Self::tx_get(tx, records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
-        let clock: ActorClock =
-            Self::tx_get(tx, records, Self::key_id(b"ac", topic_id))?.unwrap_or_default();
-        let mut tips = BTreeMap::new();
-        let tip_prefix = [b"at".as_slice(), topic_id.as_ref()].concat();
-        for item in Readable::prefix(tx, records, tip_prefix) {
-            let (key, value) = item.into_inner()?;
-            let actor = key
-                .get(2 + TopicId::LEN..)
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or_else(|| Error::Storage("corrupt actor tip key".into()))?;
-            tips.insert(
-                ActorId::from_bytes(actor),
-                postcard::from_bytes(value.as_ref())?,
-            );
-        }
-        let fingerprint = match Self::tx_get(tx, records, Self::key_id(b"fp", topic_id))? {
-            Some(fingerprint) => fingerprint,
-            None => topic_fingerprint_for(&state.heads, &clock)?,
-        };
-        let (ack, owed) = match peer_id {
-            Some(peer_id) => (
-                Self::tx_get(tx, records, Self::ack_key(topic_id, peer_id))?,
-                Readable::prefix(tx, records, Self::obligation_prefix(topic_id, peer_id))
-                    .has_row()?,
-            ),
-            None => (None, false),
-        };
-        Ok(Some(TopicView {
-            epoch: Self::tx_get(tx, records, Self::key_id(TOPIC_EPOCH_PREFIX, topic_id))?
-                .unwrap_or_default(),
-            pending_missing: Self::read_pending_missing(tx, records, topic_id)?,
-            state,
-            clock,
-            tips,
-            fingerprint,
-            ack,
-            owed,
-        }))
+        peer_id: &PeerId,
+    ) -> Result<bool> {
+        Ok(Readable::prefix(tx, records, Self::obligation_prefix(topic_id, peer_id)).has_row()?)
     }
 
     fn read_resolvable(
@@ -1651,8 +1636,10 @@ impl DatabaseStorage {
 
 impl Storage for DatabaseStorage {
     fn read_snapshot<R>(&self, read: impl FnOnce(&dyn SnapshotRead) -> Result<R>) -> Result<R> {
+        let (stamp, tx) = self.stamped()?;
         read(&DatabaseSnapshot {
-            tx: self.snapshot()?,
+            stamp,
+            tx,
             store: self,
             shown: Default::default(),
             counted: Default::default(),
@@ -1770,45 +1757,62 @@ impl Storage for DatabaseStorage {
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>> {
         self.counters.count_op();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let op: Option<Op> = Self::tx_get(&read_tx, &self.records, Self::key_id(b"o", id))?;
         match op {
-            Some(op) if self.shown(&read_tx, &op.signed.body.topic_id)? => Ok(Some(op)),
+            Some(op) if self.shown((stamp, &read_tx), &op.signed.body.topic_id)? => Ok(Some(op)),
             _ => Ok(None),
         }
     }
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>> {
         self.counters.count_meta();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let stored: Option<StoredMeta> =
             Self::tx_get(&read_tx, &self.records, Self::key_id(b"m", id))?;
         match stored {
-            Some(stored) if self.shown(&read_tx, &stored.topic_id)? => {
+            Some(stored) if self.shown((stamp, &read_tx), &stored.topic_id)? => {
                 self.loaded_meta(&read_tx, &self.records, stored).map(Some)
             }
             _ => Ok(None),
         }
     }
+    fn get_header(&self, id: &OpId) -> Result<Option<OpHeader>> {
+        match self.held_head(id) {
+            Some((header, _)) => Ok(Some(header)),
+            None => self.read_snapshot(|read| read.get_header(id)),
+        }
+    }
+    fn get_observation(&self, id: &OpId) -> Result<Option<(OpHeader, ActorClock)>> {
+        match self.held_head(id) {
+            Some(head) => Ok(Some(head)),
+            None => self.read_snapshot(|read| read.get_observation(id)),
+        }
+    }
     fn get_position(&self, id: &OpId) -> Result<Option<OpPosition>> {
         self.counters.count_meta();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let prefix: Option<MetaPrefix> =
             Self::tx_get(&read_tx, &self.records, Self::key_id(b"m", id))?;
         match prefix {
-            Some(prefix) if self.shown(&read_tx, &prefix.topic_id)? => Ok(Some(prefix.into())),
+            Some(prefix) if self.shown((stamp, &read_tx), &prefix.topic_id)? => {
+                Ok(Some(prefix.into()))
+            }
             _ => Ok(None),
         }
     }
     fn dep_resolvable(&self, id: &OpId) -> Result<bool> {
-        let read_tx = self.snapshot()?;
+        if self.held_head(id).is_some() {
+            return Ok(true);
+        }
+        let (stamp, read_tx) = self.stamped()?;
         match Self::read_resolvable(&read_tx, &self.records, id)? {
-            Some(topic_id) => self.shown(&read_tx, &topic_id),
+            Some(topic_id) => self.shown((stamp, &read_tx), &topic_id),
             None => Ok(false),
         }
     }
     fn list_ops(&self, topic_id: &TopicId) -> Result<Vec<Op>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(Vec::new());
         }
         let prefix = [b"to".as_slice(), topic_id.as_ref()].concat();
@@ -1823,17 +1827,20 @@ impl Storage for DatabaseStorage {
         Ok(out)
     }
     fn list_op_ids(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(BTreeSet::new());
         }
         Self::read_topic_ids(&read_tx, &self.records, topic_id)
     }
     fn heads(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.state.heads.clone());
+        }
         Ok(self.get(Self::key_id(b"h", topic_id))?.unwrap_or_default())
     }
     fn children(&self, op_id: &OpId) -> Result<BTreeSet<OpId>> {
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let prefix = [b"ch".as_slice(), op_id.as_ref()].concat();
         let mut out = BTreeSet::new();
         for item in Readable::prefix(&read_tx, &self.records, prefix) {
@@ -1852,7 +1859,7 @@ impl Storage for DatabaseStorage {
             )
         };
         if let Some(topic_id) = topic_of(op_id)? {
-            return Ok(if self.shown(&read_tx, &topic_id)? {
+            return Ok(if self.shown((stamp, &read_tx), &topic_id)? {
                 out
             } else {
                 BTreeSet::new()
@@ -1861,7 +1868,7 @@ impl Storage for DatabaseStorage {
         let mut shown = BTreeSet::new();
         for child in out {
             if let Some(topic_id) = topic_of(&child)?
-                && self.shown(&read_tx, &topic_id)?
+                && self.shown((stamp, &read_tx), &topic_id)?
             {
                 shown.insert(child);
             }
@@ -1869,8 +1876,11 @@ impl Storage for DatabaseStorage {
         Ok(shown)
     }
     fn actor_tip(&self, topic_id: &TopicId, actor_id: &ActorId) -> Result<Option<(u64, OpId)>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.tips.get(actor_id).copied());
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(None);
         }
         let key = [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat();
@@ -1882,8 +1892,16 @@ impl Storage for DatabaseStorage {
         actor_id: &ActorId,
         seq: u64,
     ) -> Result<Option<OpId>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        // No admitted op of an actor is above its tip.
+        if let Some(rows) = self.current_rows(topic_id)? {
+            match rows.tips.get(actor_id) {
+                Some((tip, id)) if *tip == seq => return Ok(Some(*id)),
+                Some((tip, _)) if *tip > seq => {}
+                _ => return Ok(None),
+            }
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(None);
         }
         let key = [
@@ -1902,8 +1920,8 @@ impl Storage for DatabaseStorage {
         after: u64,
         limit: usize,
     ) -> Result<Vec<(u64, OpId)>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(Vec::new());
         }
         let out =
@@ -1912,18 +1930,30 @@ impl Storage for DatabaseStorage {
         Ok(out)
     }
     fn actor_clock(&self, topic_id: &TopicId) -> Result<ActorClock> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.clock.clone());
+        }
         Ok(self.get(Self::key_id(b"ac", topic_id))?.unwrap_or_default())
     }
     fn topic_fingerprint(&self, topic_id: &TopicId) -> Result<[u8; 32]> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.fingerprint);
+        }
         match self.get(Self::key_id(b"fp", topic_id))? {
             Some(fingerprint) => Ok(fingerprint),
             None => topic_fingerprint_for(&self.heads(topic_id)?, &self.actor_clock(topic_id)?),
         }
     }
     fn max_generation(&self, topic_id: &TopicId) -> Result<u64> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.generation);
+        }
         Ok(self.get(Self::key_id(b"mg", topic_id))?.unwrap_or_default())
     }
     fn topic_state(&self, topic_id: &TopicId) -> Result<Option<TopicState>> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(Some(rows.state.clone()));
+        }
         let read_tx = self.snapshot()?;
         let Some(value) = Readable::get(&read_tx, &self.records, Self::key_id(b"ts", topic_id))?
         else {
@@ -1955,7 +1985,13 @@ impl Storage for DatabaseStorage {
         topic_id: &TopicId,
         peer_id: Option<&PeerId>,
     ) -> Result<Option<TopicView>> {
-        Self::read_topic_view(&self.snapshot()?, &self.records, topic_id, peer_id)
+        if peer_id.is_none()
+            && let Some(view) = self.held_view(topic_id)
+        {
+            return Ok(Some(view));
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        self.view_at((stamp, &read_tx), topic_id, peer_id)
     }
     fn peer_reached_op(&self, peer_id: &PeerId, op_id: &OpId) -> Result<bool> {
         let read_tx = self.snapshot()?;
@@ -2031,7 +2067,9 @@ impl Storage for DatabaseStorage {
         self.read_ready_after(after, limit)
     }
     fn pending_missing_deps(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
-        Self::read_pending_missing(&self.snapshot()?, &self.records, topic_id)
+        let (stamp, read_tx) = self.stamped()?;
+        self.waits_at((stamp, &read_tx), topic_id)
+            .map(std::sync::Arc::unwrap_or_clone)
     }
     fn is_pending(&self, op_id: &OpId) -> Result<bool> {
         Ok(Self::tx_pending_record(&self.snapshot()?, &self.records, op_id)?.is_some())
@@ -2540,16 +2578,16 @@ struct HeaderPrefix {
     actor_prev: Option<OpId>,
 }
 
-fn decode_header(bytes: &[u8]) -> Result<crate::storage::OpHeader> {
+fn decode_header(bytes: &[u8]) -> Result<OpHeader> {
     Ok(header_tail(bytes)?.0)
 }
 
-fn header_tail(bytes: &[u8]) -> Result<(crate::storage::OpHeader, &[u8])> {
+fn header_tail(bytes: &[u8]) -> Result<(OpHeader, &[u8])> {
     let (prefix, rest): (HeaderPrefix, _) = postcard::take_from_bytes(bytes)?;
     let rest = skip_ids(rest)?;
     let (generation, rest): (u64, _) = postcard::take_from_bytes(rest)?;
     Ok((
-        crate::storage::OpHeader {
+        OpHeader {
             topic_id: prefix.topic_id,
             actor_id: prefix.actor_id,
             actor_seq: prefix.actor_seq,
@@ -2663,7 +2701,9 @@ impl From<MetaPrefix> for OpPosition {
 
 /// One read transaction seen through [`SnapshotRead`].
 struct DatabaseSnapshot<'a> {
-    tx: Snapshot,
+    /// The cache mark taken before `tx` was opened.
+    stamp: u64,
+    tx: Reading,
     store: &'a DatabaseStorage,
     /// The last topic whose visibility this snapshot read.
     shown: std::cell::Cell<Option<(TopicId, bool)>>,
@@ -2695,13 +2735,18 @@ impl DatabaseSnapshot<'_> {
         Ok(value)
     }
 
+    /// The held position and observed clock of a head this snapshot shows.
+    fn held_head(&self, id: &OpId) -> Option<(OpHeader, ActorClock)> {
+        self.store.cache.as_ref()?.head(id, self.stamp)
+    }
+
     fn shown(&self, topic_id: &TopicId) -> Result<bool> {
         if let Some((known, shown)) = self.shown.get()
             && known == *topic_id
         {
             return Ok(shown);
         }
-        let shown = self.store.shown(&self.tx, topic_id)?;
+        let shown = self.store.shown((self.stamp, &self.tx), topic_id)?;
         self.shown.set(Some((*topic_id, shown)));
         Ok(shown)
     }
@@ -2807,8 +2852,11 @@ impl SnapshotRead for DatabaseSnapshot<'_> {
         let op: Op = postcard::from_bytes(&bytes)?;
         Ok(self.shown(&op.signed.body.topic_id)?.then_some(op))
     }
-    fn get_observation(&self, id: &OpId) -> Result<Option<(crate::storage::OpHeader, ActorClock)>> {
+    fn get_observation(&self, id: &OpId) -> Result<Option<(OpHeader, ActorClock)>> {
         self.store.counters.count_meta();
+        if let Some(head) = self.held_head(id) {
+            return Ok(Some(head));
+        }
         let Some(bytes) = Readable::get(
             &self.tx,
             &self.store.records,
@@ -2828,8 +2876,11 @@ impl SnapshotRead for DatabaseSnapshot<'_> {
         Ok(Some((header, clock)))
     }
 
-    fn get_header(&self, id: &OpId) -> Result<Option<crate::storage::OpHeader>> {
+    fn get_header(&self, id: &OpId) -> Result<Option<OpHeader>> {
         self.store.counters.count_meta();
+        if let Some((header, _)) = self.held_head(id) {
+            return Ok(Some(header));
+        }
         let header = Readable::get(
             &self.tx,
             &self.store.records,
@@ -2912,7 +2963,8 @@ impl SnapshotRead for DatabaseSnapshot<'_> {
         topic_id: &TopicId,
         peer_id: Option<&PeerId>,
     ) -> Result<Option<TopicView>> {
-        DatabaseStorage::read_topic_view(&self.tx, &self.store.records, topic_id, peer_id)
+        self.store
+            .view_at((self.stamp, &self.tx), topic_id, peer_id)
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>> {
         self.store.counters.count_op();
@@ -2954,6 +3006,9 @@ impl SnapshotRead for DatabaseSnapshot<'_> {
         }
     }
     fn dep_resolvable(&self, id: &OpId) -> Result<bool> {
+        if self.held_head(id).is_some() {
+            return Ok(true);
+        }
         match DatabaseStorage::read_resolvable(&self.tx, &self.store.records, id)? {
             Some(topic_id) => self.shown(&topic_id),
             None => Ok(false),
@@ -3317,7 +3372,7 @@ mod tests {
             assert!(clock_tail(&tail[..tail.len() - 1]).is_err());
             assert_eq!(
                 decode_header(&bytes).unwrap(),
-                crate::storage::OpHeader {
+                OpHeader {
                     topic_id: meta.topic_id,
                     actor_id: meta.actor_id,
                     actor_seq: meta.actor_seq,

@@ -311,9 +311,10 @@ impl<S: Storage> Oplog<S> {
         }
     }
 
-    /// Clear every integrity verdict and scan, and the membership projections, so the next
-    /// question scans the stored records again: damage from outside Irokle is found no other way.
+    /// Clear every held row, integrity verdict and scan, and the membership projections, so the
+    /// next question reads the stored records: damage from outside Irokle is found no other way.
     pub fn recheck_topics(&self) -> Result<()> {
+        self.storage.forget_rows();
         self.integrity.clear()?;
         *self.membership_cache()? = MembershipCache::default();
         Ok(())
