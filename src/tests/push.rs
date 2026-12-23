@@ -16,12 +16,16 @@ struct Pair {
     bob_net: Arc<IrohNet>,
     bob_addr: iroh::EndpointAddr,
     topics: Vec<TopicId>,
+    fetched: tokio::sync::mpsc::UnboundedReceiver<BTreeSet<TopicId>>,
 }
 
 /// Alice asks and bob answers; both hold the same topics, and alice knows that.
 async fn pair() -> Pair {
     let lookup = Lookup::new();
     let (alice, net) = client(&lookup, StreamLimits::default()).await;
+    let (sink, fetched) = tokio::sync::mpsc::unbounded_channel();
+    let net = Arc::into_inner(net).unwrap().with_received_sink(sink);
+    let net = Arc::new(net.unwrap());
     let storage = MemoryStorage::new();
     let limits = StreamLimits::default();
     let (bob, bob_net) = server(storage, &lookup, alice.peer_id(), limits).await;
@@ -35,6 +39,7 @@ async fn pair() -> Pair {
         bob_net,
         bob_addr,
         topics,
+        fetched,
     };
     pair.push().await;
     pair
@@ -73,7 +78,7 @@ fn clock(node: &Irokle, topic_id: TopicId) -> crate::ActorClock {
 /// the peer stay where they are until somebody asks for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_takes_exchange() {
-    let pair = pair().await;
+    let mut pair = pair().await;
     for topic_id in &pair.topics {
         publish(&pair.alice, *topic_id, 3, 10);
     }
@@ -98,6 +103,9 @@ async fn push_takes_exchange() {
         .await;
     assert!(synced.values().all(Result::is_ok), "{synced:?}");
     assert_eq!(clock(&pair.alice, behind), clock(&pair.bob, behind));
+    // Only what was asked for is told, and a push asks for nothing.
+    assert_eq!(pair.fetched.try_recv().unwrap(), [behind].into());
+    assert!(pair.fetched.try_recv().is_err());
     pair.shutdown().await;
 }
 

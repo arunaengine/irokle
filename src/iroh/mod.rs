@@ -375,6 +375,7 @@ pub struct SharedNet<S: Storage> {
     // Optional sink for remote genesis evictions; the journal remains the
     // recovery path when no sink is configured.
     eviction_sink: Option<tokio::sync::mpsc::UnboundedSender<TopicEviction>>,
+    received_sink: Option<tokio::sync::mpsc::UnboundedSender<BTreeSet<crate::TopicId>>>,
     /// Measurements a test reads; empty outside tests.
     probes: TestProbes,
 }
@@ -545,10 +546,24 @@ impl<S: Storage> IrohNet<S> {
                 bulk_lane: Arc::new(tokio::sync::Semaphore::new(BULK_JOBS)),
                 attempt_epoch,
                 eviction_sink,
+                received_sink: None,
                 probes: TestProbes::default(),
             }),
         }
         .checked_threads())
+    }
+
+    /// Tells `sink` the topics that got ops which this net asked a peer for, also in its background
+    /// syncs, so an application can apply them. What peers push arrives with the caller of
+    /// [`SharedNet::handle_messages`]. Set it before the net is shared.
+    pub fn with_received_sink(
+        mut self,
+        sink: tokio::sync::mpsc::UnboundedSender<BTreeSet<crate::TopicId>>,
+    ) -> io::Result<Self> {
+        let shared = Arc::get_mut(&mut self.shared);
+        let shared = shared.ok_or_else(|| io::Error::other("the net is shared already"))?;
+        shared.received_sink = Some(sink);
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -3204,6 +3219,10 @@ impl<S: Storage> SharedNet<S> {
                     };
                 }
             }
+        }
+        if let Some(sink) = self.received_sink.as_ref().filter(|_| !received.is_empty()) {
+            // Without a listener the ops wait for the application's own pass.
+            let _ = sink.send(std::mem::take(&mut received));
         }
         for (topic_id, request) in requests {
             let budget = crate::sync::PageBudget::from_credit(request.credit);
