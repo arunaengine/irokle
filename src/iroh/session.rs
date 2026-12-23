@@ -64,6 +64,8 @@ pub(super) struct SyncSession {
     remote_peer_id: Option<PeerId>,
     open_topic_id: Option<crate::TopicId>,
     open_allowed: bool,
+    /// The open topic whose summary is still owed. The answer to its fingerprint replaces it.
+    opened: Option<crate::TopicId>,
     acks: Vec<crate::sync::SyncAck>,
     /// What the peer proved by equal fingerprints, stored in one commit at the end.
     evidence: Vec<crate::storage::PeerAck>,
@@ -89,6 +91,7 @@ impl SyncSession {
             remote_peer_id: None,
             open_topic_id: None,
             open_allowed: false,
+            opened: None,
             acks: Vec::new(),
             evidence: Vec::new(),
             controls: Vec::new(),
@@ -138,6 +141,7 @@ impl SyncSession {
         message: SyncMessage,
     ) -> io::Result<()> {
         if let SyncMessage::Open(open) = &message {
+            self.answer_open(net)?;
             if open.protocol.as_bytes() != IROKLE_SYNC_ALPN {
                 return Err(invalid_data("unsupported sync protocol"));
             }
@@ -158,10 +162,9 @@ impl SyncSession {
             };
             // Deny silently, like the non-member path in handle_message, rather
             // than replying with a failure code.
-            if !allowed {
-                return Ok(());
-            }
-            self.open_allowed = true;
+            self.open_allowed = allowed;
+            self.opened = allowed.then_some(open.topic_id);
+            return Ok(());
         } else {
             if self.remote_peer_id.is_none() {
                 return Err(invalid_data(
@@ -216,7 +219,12 @@ impl SyncSession {
                 let failure = failure_scope(&message);
                 let replies = match message {
                     SyncMessage::Summary(summary) => {
-                        let replies = net.summary_reply(self.authenticated_peer_id, &summary);
+                        let replies = net.summary_reply(self.authenticated_peer_id, &summary).map(
+                            |(replies, evidence)| {
+                                self.evidence.extend(evidence);
+                                replies
+                            },
+                        );
                         self.summaries.insert(summary.topic_id, summary);
                         replies
                     }
@@ -224,26 +232,55 @@ impl SyncSession {
                         .compare_fingerprint(self.authenticated_peer_id, &fingerprint)
                         .map(|(replies, evidence)| {
                             self.evidence.extend(evidence);
+                            // A topic not held here has no fingerprint, so its open is answered.
+                            if !replies.is_empty() {
+                                self.opened = None;
+                            }
+                            // An equal fingerprint says all that an ack would.
+                            if matches!(replies[..], [SyncMessage::Fingerprint(_)]) {
+                                self.replies.remove(&fingerprint.topic_id);
+                            }
                             replies
                         }),
                     message => net.handle_message(message, self.remote_peer_id, &self.ahead),
                 };
-                match replies {
-                    Ok(responses) => {
-                        for response in responses {
-                            self.keep_reply(net, response)?;
-                        }
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let failure = failure.ok_or(error)?;
-                        tracing::warn!(topic_id = %failure.topic_id, "failing one sync topic");
-                        let failure = SyncMessage::Failure(failure);
-                        self.retain(&failure)?;
-                        self.controls.push(failure);
-                        Ok(())
-                    }
-                }
+                self.keep_replies(net, replies, failure)
+            }
+        }
+    }
+
+    /// Answers the open topic with its summary, unless a fingerprint was answered instead. It comes
+    /// after the messages of the topic, so it speaks for what they changed.
+    fn answer_open<S: Storage>(&mut self, net: &SharedNet<S>) -> io::Result<()> {
+        let Some(topic_id) = self.opened.take() else {
+            return Ok(());
+        };
+        let failure = crate::sync::SyncFailure {
+            topic_id,
+            code: crate::sync::SyncFailureCode::Open,
+        };
+        let replies = net.open_reply(self.authenticated_peer_id, topic_id);
+        self.keep_replies(net, replies, Some(failure))
+    }
+
+    /// Queues the replies to one message, or the failure of its topic.
+    fn keep_replies<S: Storage>(
+        &mut self,
+        net: &SharedNet<S>,
+        replies: io::Result<Vec<SyncMessage>>,
+        failure: Option<crate::sync::SyncFailure>,
+    ) -> io::Result<()> {
+        match replies {
+            Ok(responses) => responses
+                .into_iter()
+                .try_for_each(|response| self.keep_reply(net, response)),
+            Err(error) => {
+                let failure = failure.ok_or(error)?;
+                tracing::warn!(topic_id = %failure.topic_id, "failing one sync topic");
+                let failure = SyncMessage::Failure(failure);
+                self.retain(&failure)?;
+                self.controls.push(failure);
+                Ok(())
             }
         }
     }
@@ -293,6 +330,7 @@ impl SyncSession {
         limits: StreamLimits,
         served: bool,
     ) -> io::Result<(Vec<SyncMessage>, usize)> {
+        self.answer_open(net)?;
         let failures = self.apply_acks(net)?;
         let mut responses = std::mem::take(&mut self.controls);
         responses.extend(failures);

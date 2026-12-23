@@ -247,6 +247,8 @@ async fn positions_keep_share() {
             .handle(&net, SyncMessage::Request(case.request.clone()))
             .unwrap();
     }
+    // The summary of the last open is owed until the end of the stream, but takes room too.
+    session.answer_open(&net).unwrap();
     session.hold(&net.budget).unwrap();
     let control_bytes = session
         .controls
@@ -387,6 +389,7 @@ async fn positions_keep_share() {
     let mut request = cases[1].request.clone();
     request.actor_range_hints[1].from_exclusive = 1;
     session.handle(&net, SyncMessage::Request(request)).unwrap();
+    session.answer_open(&net).unwrap();
     session.hold(&net.budget).unwrap();
     let controls = session
         .controls

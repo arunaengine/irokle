@@ -3465,19 +3465,70 @@ impl<S: Storage> SharedNet<S> {
         Ok(targets)
     }
 
+    /// Asks a peer for what its summary shows beyond this side. A summary equal to this side's
+    /// state proves what the peer holds, as an equal fingerprint does.
     fn summary_reply(
         &self,
         peer_id: PeerId,
         summary: &SyncSummary,
-    ) -> io::Result<Vec<SyncMessage>> {
+    ) -> io::Result<(Vec<SyncMessage>, Option<crate::storage::PeerAck>)> {
+        let fingerprint = crate::sync::SyncFingerprint {
+            topic_id: summary.topic_id,
+            fingerprint: summary.fingerprint,
+        };
+        if let (_, Some(evidence)) = self.compare_fingerprint(peer_id, &fingerprint)? {
+            return Ok((Vec::new(), Some(evidence)));
+        }
         let request = self
             .node
             .plan_sync_request(peer_id, summary)
             .map_err(invalid_data)?;
         if request.wants.is_empty() && request.actor_range_hints.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        Ok(vec![SyncMessage::Request(request)])
+        Ok((vec![SyncMessage::Request(request)], None))
+    }
+
+    /// The summary of a topic that `peer_id` opened, with what it already staged here of a topic
+    /// this side does not hold. Unknown topics return an empty one, so an inviter can bootstrap a
+    /// new member by pushing the signed history; a topic closed to the peer gets no answer.
+    pub(super) fn open_reply(
+        &self,
+        peer_id: PeerId,
+        topic_id: crate::TopicId,
+    ) -> io::Result<Vec<SyncMessage>> {
+        // The permission and the summary come from one snapshot.
+        let summary = self
+            .node
+            .storage()
+            .read_snapshot(|read| {
+                if let Some(view) = read.topic_view(&topic_id, None)?
+                    && !may_open_topic(&view.state, peer_id)
+                {
+                    return Ok(None);
+                }
+                let sync = self.node.sync_engine();
+                sync.summary_in(read, topic_id).map(Some)
+            })
+            .map_err(invalid_data)?;
+        let Some(mut summary) = summary else {
+            return Ok(Vec::new());
+        };
+        if summary.genesis.is_none()
+            && let Some(staged) = self
+                .node
+                .staged_topic(peer_id, topic_id)
+                .map_err(invalid_data)?
+            && let Some(genesis) = staged.genesis
+        {
+            summary.staged = Some(crate::sync::SyncReceipt {
+                topic_id,
+                genesis,
+                session: staged.session,
+                clock: staged.clock,
+            });
+        }
+        Ok(vec![SyncMessage::Summary(summary)])
     }
 
     /// Answers a peer's fingerprint with this side's own if both match, or else with a summary.
@@ -3538,64 +3589,9 @@ impl<S: Storage> SharedNet<S> {
         ahead: &Ahead,
     ) -> io::Result<Vec<SyncMessage>> {
         match message {
-            SyncMessage::Open(open) => {
-                let peer_id = remote_peer_id
-                    .ok_or_else(|| invalid_data("sync open requires authenticated peer context"))?;
-                // Unknown topics return an empty local summary so an inviter can
-                // bootstrap a new member by pushing the signed genesis/history.
-                // The permission and the summary come from one snapshot.
-                let summary = self
-                    .node
-                    .storage()
-                    .read_snapshot(|read| {
-                        if let Some(view) = read.topic_view(&open.topic_id, None)?
-                            && !may_open_topic(&view.state, peer_id)
-                        {
-                            return Ok(None);
-                        }
-                        self.node
-                            .sync_engine()
-                            .summary_in(read, open.topic_id)
-                            .map(Some)
-                    })
-                    .map_err(invalid_data)?;
-                let Some(mut summary) = summary else {
-                    return Ok(Vec::new());
-                };
-                // A topic not held here names what this peer already staged.
-                if summary.genesis.is_none()
-                    && let Some(staged) = self
-                        .node
-                        .staged_topic(peer_id, open.topic_id)
-                        .map_err(invalid_data)?
-                    && let Some(genesis) = staged.genesis
-                {
-                    summary.staged = Some(crate::sync::SyncReceipt {
-                        topic_id: open.topic_id,
-                        genesis,
-                        session: staged.session,
-                        clock: staged.clock,
-                    });
-                }
-                Ok(vec![SyncMessage::Summary(summary)])
-            }
-            SyncMessage::Fingerprint(fingerprint) => {
-                let peer_id = remote_peer_id.ok_or_else(|| {
-                    invalid_data("sync fingerprint requires a preceding SyncOpen with peer_id")
-                })?;
-                let (replies, evidence) = self.compare_fingerprint(peer_id, &fingerprint)?;
-                for stored in self.node.store_evidence(evidence.into_iter().collect()) {
-                    stored.map_err(invalid_data)?;
-                    self.reconsider_target(peer_id, fingerprint.topic_id);
-                }
-                Ok(replies)
-            }
-            SyncMessage::Summary(summary) => {
-                let peer_id = remote_peer_id.ok_or_else(|| {
-                    invalid_data("sync summary requires a preceding SyncOpen with peer_id")
-                })?;
-                self.summary_reply(peer_id, &summary)
-            }
+            SyncMessage::Open(_) | SyncMessage::Fingerprint(_) | SyncMessage::Summary(_) => Err(
+                invalid_data("sync open, fingerprint and summary must be answered by the session"),
+            ),
             SyncMessage::Request(_) => {
                 Err(invalid_data("sync request must be served by the session"))
             }
