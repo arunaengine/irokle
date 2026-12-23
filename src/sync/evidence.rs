@@ -2,6 +2,8 @@
 //! Evidence of what peers hold: signed acknowledgements, fingerprint matches,
 //! forwarding obligations and reports.
 
+#[cfg(feature = "iroh")]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::storage::{PeerAck, SnapshotRead, Storage, SyncObligation, TopicState};
@@ -109,21 +111,73 @@ impl<S: Storage> SyncEngine<S> {
         topic_id: TopicId,
         fingerprint: [u8; 32],
     ) -> Result<bool> {
+        let matched = self.record_fingerprints(peer_id, [(topic_id, fingerprint)].into());
+        matched.into_values().next().unwrap_or(Ok(false))
+    }
+
+    /// [`Self::record_fingerprint`] for every topic of one exchange, in one commit.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn record_fingerprints(
+        &self,
+        peer_id: PeerId,
+        fingerprints: BTreeMap<TopicId, [u8; 32]>,
+    ) -> BTreeMap<TopicId, Result<bool>> {
+        let mut results = BTreeMap::new();
+        let mut evidence = Vec::new();
+        for (topic_id, fingerprint) in fingerprints {
+            match self.match_fingerprint(peer_id, topic_id, fingerprint) {
+                Ok(Some(proof)) => evidence.push(proof),
+                Ok(None) => drop(results.insert(topic_id, Ok(false))),
+                Err(error) => drop(results.insert(topic_id, Err(error))),
+            }
+        }
+        let topics = evidence.iter().map(|proof| proof.topic_id);
+        let topics = topics.collect::<Vec<_>>();
+        let stored = self.store_evidence(evidence);
+        results.extend((topics.into_iter()).zip(stored.into_iter().map(|one| one.map(|()| true))));
+        results
+    }
+
+    /// Stores proofs of one exchange in one commit, with one result for each. Only a failure of
+    /// the store is shared by all.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn store_evidence(&self, evidence: Vec<PeerAck>) -> Vec<Result<()>> {
+        let count = evidence.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        match self.oplog.storage().apply_peer_acks(evidence) {
+            Ok(stored) => stored.into_iter().map(|one| one.map(drop)).collect(),
+            Err(error) => {
+                let source = std::sync::Arc::new(error);
+                let shared = || Err(Error::Shared(std::sync::Arc::clone(&source)));
+                std::iter::repeat_with(shared).take(count).collect()
+            }
+        }
+    }
+
+    /// What `peer_id` proves by a fingerprint equal to that of this topic now.
+    #[cfg(feature = "iroh")]
+    fn match_fingerprint(
+        &self,
+        peer_id: PeerId,
+        topic_id: TopicId,
+        fingerprint: [u8; 32],
+    ) -> Result<Option<PeerAck>> {
         let (state, heads, clock) = self.ack_frontier(&topic_id)?;
         if !state.members.contains(&peer_id) {
             return Err(Error::NotTopicMember);
         }
         if crate::storage::topic_fingerprint_for(&heads, &clock)? != fingerprint {
-            return Ok(false);
+            return Ok(None);
         }
-        self.oplog.storage().apply_peer_ack(PeerAck {
+        Ok(Some(PeerAck {
             peer_id,
             topic_id,
             genesis: Some(state.genesis),
             heads,
             clock,
-        })?;
-        Ok(true)
+        }))
     }
 
     fn validate_ack(&self, ack: &SyncAck) -> Result<Option<PeerAck>> {

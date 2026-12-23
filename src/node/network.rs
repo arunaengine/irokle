@@ -6,7 +6,7 @@ use crate::node::{Ahead, Irokle, IrokleBuilder, ReceiveOutcome, WriteConcern};
 use crate::storage::Storage;
 use crate::sync::{SyncData, SyncEngine};
 use crate::{Ed25519Signer, Error, OpId, PeerId, Result, TopicEviction, TopicId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Topics `sync_topic_now` synchronizes at once.
@@ -306,6 +306,18 @@ impl<S: Storage> Irokle<S> {
         fingerprint: [u8; 32],
     ) -> Result<bool> {
         self.sync.record_fingerprint(peer_id, topic_id, fingerprint)
+    }
+
+    pub(crate) fn record_fingerprints(
+        &self,
+        peer_id: PeerId,
+        fingerprints: BTreeMap<TopicId, [u8; 32]>,
+    ) -> BTreeMap<TopicId, Result<bool>> {
+        self.sync.record_fingerprints(peer_id, fingerprints)
+    }
+
+    pub(crate) fn store_evidence(&self, evidence: Vec<crate::storage::PeerAck>) -> Vec<Result<()>> {
+        self.sync.store_evidence(evidence)
     }
 
     pub(crate) fn ensure_peer_allowed(

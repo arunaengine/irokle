@@ -65,6 +65,8 @@ pub(super) struct SyncSession {
     open_topic_id: Option<crate::TopicId>,
     open_allowed: bool,
     acks: Vec<crate::sync::SyncAck>,
+    /// What the peer proved by equal fingerprints, stored in one commit at the end.
+    evidence: Vec<crate::storage::PeerAck>,
     controls: Vec<SyncMessage>,
     /// One ack per topic that received data, covering every message of it.
     replies: BTreeMap<crate::TopicId, crate::sync::SyncAck>,
@@ -88,6 +90,7 @@ impl SyncSession {
             open_topic_id: None,
             open_allowed: false,
             acks: Vec::new(),
+            evidence: Vec::new(),
             controls: Vec::new(),
             replies: BTreeMap::new(),
             receipts: BTreeMap::new(),
@@ -217,6 +220,12 @@ impl SyncSession {
                         self.summaries.insert(summary.topic_id, summary);
                         replies
                     }
+                    SyncMessage::Fingerprint(fingerprint) => net
+                        .compare_fingerprint(self.authenticated_peer_id, &fingerprint)
+                        .map(|(replies, evidence)| {
+                            self.evidence.extend(evidence);
+                            replies
+                        }),
                     message => net.handle_message(message, self.remote_peer_id, &self.ahead),
                 };
                 match replies {
@@ -284,8 +293,9 @@ impl SyncSession {
         limits: StreamLimits,
         served: bool,
     ) -> io::Result<(Vec<SyncMessage>, usize)> {
+        let failures = self.apply_acks(net)?;
         let mut responses = std::mem::take(&mut self.controls);
-        responses.extend(self.apply_acks(net)?);
+        responses.extend(failures);
         responses.extend(
             std::mem::take(&mut self.replies)
                 .into_values()
@@ -446,9 +456,35 @@ impl SyncSession {
         Ok((responses, held))
     }
 
+    /// Stores what equal fingerprints proved. A topic whose proof is refused fails, and its
+    /// equal answer is taken back.
+    fn store_evidence<S: Storage>(&mut self, net: &SharedNet<S>) -> io::Result<()> {
+        let evidence = std::mem::take(&mut self.evidence);
+        let topics = evidence.iter().map(|proof| proof.topic_id);
+        let topics = topics.collect::<Vec<_>>();
+        for (topic_id, stored) in topics.into_iter().zip(net.node.store_evidence(evidence)) {
+            let Err(error) = stored else {
+                net.reconsider_target(self.authenticated_peer_id, topic_id);
+                continue;
+            };
+            tracing::warn!(%topic_id, %error, "failing one sync topic");
+            let failure = SyncMessage::Failure(crate::sync::SyncFailure {
+                topic_id,
+                code: crate::sync::SyncFailureCode::Fingerprint,
+            });
+            self.retain(&failure)?;
+            self.controls.retain(|reply| {
+                !matches!(reply, SyncMessage::Fingerprint(sent) if sent.topic_id == topic_id)
+            });
+            self.controls.push(failure);
+        }
+        Ok(())
+    }
+
     /// One rejected ack, a stale clock after a reset or one bound to another
     /// peer, must not discard the others. Each rejection names its own topic.
     fn apply_acks<S: Storage>(&mut self, net: &SharedNet<S>) -> io::Result<Vec<SyncMessage>> {
+        self.store_evidence(net)?;
         let acks = std::mem::take(&mut self.acks);
         if acks.is_empty() {
             return Ok(Vec::new());

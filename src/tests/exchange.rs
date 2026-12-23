@@ -219,3 +219,40 @@ async fn unserved_claim_blocks() {
     pair.alice.shutdown_iroh().await;
     pair.bob.shutdown_iroh().await;
 }
+
+/// Equal fingerprints of one exchange are stored in one commit. A topic that differs, or whose
+/// member the peer is not, keeps nothing from the others.
+#[cfg(feature = "database")]
+#[test]
+fn fingerprints_share_commit() {
+    each_database(|place| {
+        let storage = place.store();
+        let config = NodeConfig {
+            signer: Ed25519Signer::from_bytes(&[1; 32]),
+            ..NodeConfig::default()
+        };
+        let node = Irokle::with_storage(storage.clone(), config).unwrap();
+        let peer = Ed25519Signer::from_bytes(&[2; 32]).peer_id();
+        let topics = [true, true, true, false].map(|member| {
+            let config = TopicConfig {
+                initial_peers: member.then_some(peer).into_iter().collect(),
+                ..TopicConfig::default()
+            };
+            node.create_topic::<Note>(config).unwrap().id()
+        });
+        let mut fingerprints = topics
+            .map(|topic| (topic, storage.topic_fingerprint(&topic).unwrap()))
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        fingerprints.insert(topics[2], [0; 32]);
+        let attempts = storage.counters().transaction_attempts;
+        let mut recorded = node.record_fingerprints(peer, fingerprints);
+        assert_eq!(storage.counters().transaction_attempts, attempts + 1);
+        for (topic, stored) in [(topics[0], true), (topics[1], true), (topics[2], false)] {
+            assert_eq!(recorded.remove(&topic).unwrap().unwrap(), stored);
+            assert_eq!(storage.peer_ack(&peer, &topic).unwrap().is_some(), stored);
+        }
+        let stranger = recorded.remove(&topics[3]).unwrap();
+        assert!(matches!(stranger, Err(Error::NotTopicMember)));
+    });
+}

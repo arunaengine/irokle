@@ -1971,30 +1971,31 @@ impl<S: Storage> IrohNet<S> {
         let held_charge = Arc::clone(&charge);
         let decided = self
             .run_job(Lane::Control, move |shared| {
-                let decided = matching
+                let (whole, damaged) =
+                    matching
+                        .into_iter()
+                        .partition::<BTreeMap<_, _>, _>(|(topic_id, _)| {
+                            shared.topic_is_whole(*topic_id)
+                        });
+                let incomplete = "local topic is incomplete despite a matching fingerprint";
+                let recorded = shared.node.record_fingerprints(remote_peer_id, whole);
+                let decided = recorded
                     .into_iter()
-                    .map(|(topic_id, fingerprint)| {
-                        if !shared.topic_is_whole(topic_id) {
-                            return (
-                                topic_id,
-                                Err(invalid_data(
-                                    "local topic is incomplete despite a matching fingerprint",
-                                )),
-                            );
-                        }
-                        let outcome = shared
-                            .node
-                            .record_fingerprint(remote_peer_id, topic_id, fingerprint)
-                            .map_err(invalid_data)
-                            .and_then(|matched| {
-                                if matched {
-                                    Ok(())
-                                } else {
-                                    Err(invalid_data("topic changed during fingerprint exchange"))
-                                }
-                            });
+                    .map(|(topic_id, matched)| {
+                        let outcome = match matched.map_err(invalid_data) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                Err(invalid_data("topic changed during fingerprint exchange"))
+                            }
+                            Err(error) => Err(error),
+                        };
                         (topic_id, outcome)
                     })
+                    .chain(
+                        damaged
+                            .into_keys()
+                            .map(|topic_id| (topic_id, Err(invalid_data(incomplete)))),
+                    )
                     .collect::<Vec<_>>();
                 (decided, held_charge)
             })
@@ -3449,6 +3450,57 @@ impl<S: Storage> SharedNet<S> {
         Ok(vec![SyncMessage::Request(request)])
     }
 
+    /// Answers a peer's fingerprint with this side's own if both match, or else with a summary.
+    /// A match of a member also proves what it holds, which the caller stores.
+    pub(super) fn compare_fingerprint(
+        &self,
+        peer_id: PeerId,
+        fingerprint: &crate::sync::SyncFingerprint,
+    ) -> io::Result<(Vec<SyncMessage>, Option<crate::storage::PeerAck>)> {
+        let topic_id = fingerprint.topic_id;
+        let compared = self
+            .node
+            .storage()
+            .read_snapshot(|read| {
+                let Some(view) = read.topic_view(&topic_id, None)? else {
+                    return Ok(None);
+                };
+                if !may_open_topic(&view.state, peer_id) {
+                    return Ok(None);
+                }
+                // One integrity answer serves the digest, the verdict and the summary.
+                let integrity = self.node.integrity_in(read, &view)?;
+                let local = crate::sync::digest_for(&view, &integrity)?;
+                let whole = integrity.certifies(&view);
+                let member = view.state.members.contains(&peer_id);
+                let summary = crate::sync::SyncEngine::<S>::summary_for(view, &integrity)?;
+                Ok(Some((local, whole, member, summary)))
+            })
+            .map_err(invalid_data)?;
+        let Some((local, whole, member, summary)) = compared else {
+            return Ok((Vec::new(), None));
+        };
+        // A damaged responder must fall through to the summary path so
+        // the requester can serve what this side cannot resolve.
+        if local != fingerprint.fingerprint || !whole {
+            return Ok((vec![SyncMessage::Summary(summary)], None));
+        }
+        // The compared state itself is what the peer holds, whatever changes until this is
+        // stored; the store checks its branch and the membership again.
+        let evidence = member.then(|| crate::storage::PeerAck {
+            peer_id,
+            topic_id,
+            genesis: summary.genesis,
+            heads: summary.heads,
+            clock: summary.actor_clock,
+        });
+        let reply = crate::sync::SyncFingerprint {
+            topic_id,
+            fingerprint: local,
+        };
+        Ok((vec![SyncMessage::Fingerprint(reply)], evidence))
+    }
+
     fn handle_message(
         &self,
         message: SyncMessage,
@@ -3501,52 +3553,12 @@ impl<S: Storage> SharedNet<S> {
                 let peer_id = remote_peer_id.ok_or_else(|| {
                     invalid_data("sync fingerprint requires a preceding SyncOpen with peer_id")
                 })?;
-                let topic_id = fingerprint.topic_id;
-                let compared = self
-                    .node
-                    .storage()
-                    .read_snapshot(|read| {
-                        let Some(view) = read.topic_view(&topic_id, None)? else {
-                            return Ok(None);
-                        };
-                        if !may_open_topic(&view.state, peer_id) {
-                            return Ok(None);
-                        }
-                        // One integrity answer serves the digest, the verdict and the summary.
-                        let integrity = self.node.integrity_in(read, &view)?;
-                        let local = crate::sync::digest_for(&view, &integrity)?;
-                        let whole = integrity.certifies(&view);
-                        let member = view.state.members.contains(&peer_id);
-                        let summary = crate::sync::SyncEngine::<S>::summary_for(view, &integrity)?;
-                        Ok(Some((local, whole, member, summary)))
-                    })
-                    .map_err(invalid_data)?;
-                let Some((local, whole, member, summary)) = compared else {
-                    return Ok(Vec::new());
-                };
-                // A damaged responder must fall through to the summary path so
-                // the requester can serve what this side cannot resolve. The
-                // evidence write re-checks the frontier it certifies.
-                if local == fingerprint.fingerprint
-                    && whole
-                    && (!member
-                        || self
-                            .node
-                            .record_fingerprint(peer_id, topic_id, fingerprint.fingerprint)
-                            .map_err(invalid_data)?)
-                {
-                    if member {
-                        self.reconsider_target(peer_id, topic_id);
-                    }
-                    Ok(vec![SyncMessage::Fingerprint(
-                        crate::sync::SyncFingerprint {
-                            topic_id,
-                            fingerprint: local,
-                        },
-                    )])
-                } else {
-                    Ok(vec![SyncMessage::Summary(summary)])
+                let (replies, evidence) = self.compare_fingerprint(peer_id, &fingerprint)?;
+                for stored in self.node.store_evidence(evidence.into_iter().collect()) {
+                    stored.map_err(invalid_data)?;
+                    self.reconsider_target(peer_id, fingerprint.topic_id);
                 }
+                Ok(replies)
             }
             SyncMessage::Summary(summary) => {
                 let peer_id = remote_peer_id.ok_or_else(|| {
