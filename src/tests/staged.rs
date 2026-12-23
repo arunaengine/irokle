@@ -336,3 +336,280 @@ fn waiting_ops_follow() {
     });
 }
 
+/// An event that carries many documents.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Documents(PayloadBatch);
+
+impl Event for Documents {
+    const TYPE_ID: &'static str = "test.documents";
+}
+
+/// 500 documents of 2 KB are one op with one signature. A receiver applies them by position, and
+/// one that it cannot apply yet does not hold back the others.
+#[test]
+fn batch_applies_partly() {
+    each_database(|place| {
+        const COUNT: usize = 500;
+        let db = place.database();
+        let (node, rows) = shared_node(&db, 1);
+        let writer = crate::tests::support::node(2);
+        let config = TopicConfig {
+            initial_peers: [node.peer_id()].into(),
+            ..TopicConfig::default()
+        };
+        let topic = writer.create_topic::<Documents>(config).unwrap();
+        let sent = |ops: Vec<Op>| SyncData {
+            topic_id: topic.id(),
+            ops,
+        };
+        let history = oplog::topological(writer.storage(), &topic.id()).unwrap();
+        node.receive_sync_data_from(writer.peer_id(), sent(history))
+            .unwrap();
+        let document = |index: usize| Bytes::from(vec![index as u8; 2048]);
+        let mut batches = PayloadBatch::pack((0..COUNT).map(document), MAX_EVENT_BYTES).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = batches.remove(0);
+        assert!(batch.encoded_len().unwrap() < COUNT * 2048 + 2048);
+        topic.publish(Documents(batch)).unwrap();
+        let ops = oplog::topological(writer.storage(), &topic.id()).unwrap();
+        let checks = || crate::op::VERIFICATIONS.with(|count| count.get());
+
+        let before = checks();
+        let mut change = node.begin_change([topic.id()]).unwrap();
+        let mut tx = db.transaction().unwrap();
+        let add = |tx: &mut commonstorage::WriteTransaction, admitted: &[Op]| {
+            let [op] = admitted else {
+                panic!("{} ops", admitted.len());
+            };
+            let TopicPayload::Event(event) = &op.signed.body.payload else {
+                panic!("no event");
+            };
+            let Documents(batch) = event.decode_event()?;
+            for (position, document) in batch.payloads().iter().enumerate() {
+                let key = [op.id.as_ref(), &(position as u32).to_be_bytes()].concat();
+                let applies = position != 7;
+                let state = [&[u8::from(applies)], document.as_ref()].concat();
+                tx.insert(&rows, key, state);
+            }
+            Ok(())
+        };
+        let data = sent(ops[1..].to_vec());
+        change
+            .receive_data(&mut tx, writer.peer_id(), data, add)
+            .unwrap();
+        assert_eq!(checks(), before + 1);
+        tx.commit().unwrap();
+        change.publish().follow_up();
+        let snapshot = db.snapshot();
+        let states = snapshot
+            .prefix(&rows, ops[1].id)
+            .map(|row| row.value().unwrap()[0]);
+        let states = states.collect::<Vec<_>>();
+        assert_eq!((states.len(), states[7]), (COUNT, 0));
+        assert_eq!(
+            states.iter().filter(|state| **state == 1).count(),
+            COUNT - 1
+        );
+    });
+}
+
+/// Data that reaches a node with a receiver is stored together with the application's rows. The
+/// receiver leaves the history of an unknown topic to the node it is given.
+#[test]
+fn receiver_joins_rows() {
+    each_database(|place| {
+        let db = place.database();
+        let (node, rows) = shared_node(&db, 1);
+        let applied = rows.clone();
+        let node = node.with_receiver(move |node, source, data| {
+            if node.storage().topic_state(&data.topic_id)?.is_none() {
+                return node.receive_sync_outcome(source, data);
+            }
+            let mut change = node.begin_change([data.topic_id])?;
+            let mut tx = node.storage().database().transaction()?;
+            change.receive_data(&mut tx, source, data, |tx, admitted| {
+                for op in admitted {
+                    tx.insert(&applied, op.id.as_ref(), b"applied".as_slice());
+                }
+                Ok(())
+            })?;
+            tx.commit()?;
+            let published = change.publish();
+            published.follow_up();
+            let received = &published.received[0];
+            Ok(crate::ReceiveOutcome::Acked {
+                ack: Box::new(published.sign_ack(received)?),
+                evictions: received.eviction.iter().cloned().collect(),
+            })
+        });
+        let writer = crate::tests::support::node(2);
+        let config = TopicConfig {
+            initial_peers: [node.peer_id()].into(),
+            ..TopicConfig::default()
+        };
+        let topic = writer.create_topic::<Note>(config).unwrap().id();
+        let mut ops = oplog::topological(writer.storage(), &topic).unwrap();
+        ops.extend(remote_notes(&writer, &ops, 2));
+        for (part, applied) in [(&ops[..1], 0), (&ops[1..], 2), (&ops[..], 2)] {
+            let data = SyncData {
+                topic_id: topic,
+                ops: part.to_vec(),
+            };
+            let (ack, _) = node.receive_sync_data_from(writer.peer_id(), data).unwrap();
+            ack.verify_signature().unwrap();
+            assert_eq!(ack.clock, node.storage().actor_clock(&topic).unwrap());
+            assert_eq!(db.snapshot().iter(&rows).count(), applied);
+        }
+        assert_held(node.storage(), topic);
+    });
+}
+
+/// Numbers that differ from call to call but not from run to run.
+struct Choices(u64);
+
+impl Choices {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// Appends one event in a change of its own, whose commit or publication may fail or be missing.
+fn append_joined(node: &Node, db: &Database, event: &BoundEvent, choices: &mut Choices) -> bool {
+    let mut change: StagedChange = node.begin_change([event.topic_id]).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let staged = change.create_events(&mut tx, std::slice::from_ref(event));
+    let fate = choices.next(8);
+    if staged.is_err() || fate == 0 {
+        return false;
+    }
+    if fate == 1 {
+        drop(change);
+        return tx.commit().is_ok();
+    }
+    let committed = tx.commit().is_ok();
+    if committed && fate != 2 {
+        change.publish().follow_up();
+    }
+    committed
+}
+
+/// Receives, appends, joint changes and failed commits of few topics run at once, with a sync per
+/// commit and without. The end state is the one that the stored ops give one by one, and what is
+/// held is never another one.
+#[test]
+fn parallel_changes_agree() {
+    each_database(|place| {
+        const EVENTS: usize = 24;
+        let durabilities = [Durability::Buffer, Durability::SyncAll];
+        for durability in durabilities {
+            let folder = tempfile::tempdir().unwrap();
+            parallel_changes(&Place::new(place.kind, folder.path()), durability, EVENTS);
+        }
+    });
+}
+
+fn parallel_changes(place: &Place, durability: Durability, events: usize) {
+    let db = place.database();
+    let (node, _) = durable_node(&db, 1, durability);
+    let commits = std::sync::atomic::AtomicUsize::new(0);
+    node.storage().set_hook(move |step| {
+        let fails = step == crate::storage::Hook::AdmissionCommit
+            && commits.fetch_add(1, Ordering::SeqCst) % 11 == 10;
+        match fails {
+            true => Err(Error::Storage("injected commit failure".into())),
+            false => Ok(()),
+        }
+    });
+    let writers = [2, 3].map(crate::tests::support::node);
+    let topics = [(); 2].map(|()| note_topic(&node, &writers));
+    let done = AtomicBool::new(false);
+    let appended = std::thread::scope(|scope| {
+        let mut receivers = Vec::new();
+        for (lane, writer) in writers.iter().enumerate() {
+            for (index, topic) in topics.iter().enumerate() {
+                let notes = remote_notes(writer, &history(&node, topic.0), events);
+                let (node, seed) = (&node, (lane * 2 + index + 1) as u64);
+                receivers.push(scope.spawn(move || {
+                    let mut choices = Choices::new(seed);
+                    let mut left = notes;
+                    while !left.is_empty() {
+                        let count = left.len().min(1 + choices.next(4) as usize);
+                        // Now and then an op comes before the one it depends on.
+                        let skip = usize::from(left.len() > count && choices.next(3) == 0);
+                        let ops = left[skip..skip + count].to_vec();
+                        let data = SyncData {
+                            topic_id: ops[0].signed.body.topic_id,
+                            ops,
+                        };
+                        if node.receive_sync_data_from(writer.peer_id(), data).is_ok() {
+                            left.drain(skip..skip + count);
+                        }
+                    }
+                }));
+            }
+        }
+        let mut appenders = Vec::new();
+        for lane in 0..3_u64 {
+            let (node, db, topics) = (&node, &db, &topics);
+            appenders.push(scope.spawn(move || {
+                let mut choices = Choices::new(lane + 11);
+                let mut appended = 0;
+                for index in 0..events {
+                    let topic = topics[choices.next(2) as usize];
+                    let event = note_event(node, topic, &format!("{lane}-{index}"));
+                    if choices.next(6) == 0 {
+                        let busy = commonstorage::Error::new(ErrorKind::Locked, "held");
+                        db.fail_next(Failure::BeforeChange, busy);
+                    }
+                    appended += usize::from(match lane {
+                        0 => node.create_events(&[event]).is_ok(),
+                        _ => append_joined(node, db, &event, &mut choices),
+                    });
+                }
+                appended
+            }));
+        }
+        let (node, done) = (&node, &done);
+        let reader = scope.spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                for topic in &topics {
+                    let view = view(node.storage(), topic.0);
+                    // Heads, clock and tips of one commit fit together.
+                    let tips = view.tips.iter().map(|(actor, (seq, _))| (*actor, *seq));
+                    let clock = view.clock.iter().map(|(actor, seq)| (*actor, *seq));
+                    assert!(tips.eq(clock.collect::<std::collections::BTreeMap<_, _>>()));
+                    for head in &view.state.heads {
+                        let position = node.storage().get_position(head).unwrap().unwrap();
+                        assert!(view.clock.get(&position.actor_id) >= position.actor_seq);
+                    }
+                }
+            }
+        });
+        receivers.into_iter().for_each(|lane| lane.join().unwrap());
+        let appended = appenders.into_iter().map(|lane| lane.join().unwrap());
+        let appended = appended.sum::<usize>();
+        done.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        appended
+    });
+    node.oplog().reconcile_pending_ops().unwrap();
+    let mut stored = 0;
+    for topic in &topics {
+        assert_held(node.storage(), topic.0);
+        let ops = history(&node, topic.0);
+        stored += ops.len() - 1;
+        let single = MemoryStorage::new();
+        let log = oplog::Oplog::with_storage(single.clone());
+        ops.into_iter().for_each(|op| log.receive_op(op).unwrap());
+        let expected = single.topic_view(&topic.0, None).unwrap().unwrap();
+        assert_eq!(view(node.storage(), topic.0), expected);
+    }
+    assert_eq!(stored, appended + writers.len() * topics.len() * events);
+}
