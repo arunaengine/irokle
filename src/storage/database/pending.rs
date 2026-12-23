@@ -15,7 +15,7 @@ use crate::storage::{
     check_pending_quota, pending_op_bytes,
 };
 
-type Tx = crate::storage::pressure::Transaction;
+type Tx<'a> = crate::storage::pressure::Transaction<'a>;
 type Records = Keyspace;
 
 /// Payload of a buffered op, `pp<op>`.
@@ -68,6 +68,11 @@ impl DatabaseStorage {
         Ok(Self::tx_usage(tx, records, TOTAL_USAGE)?.bytes)
     }
 
+    /// The number of all buffered ops.
+    pub(super) fn tx_pending_ops(tx: &impl Readable, records: &Records) -> Result<u64> {
+        Ok(Self::tx_usage(tx, records, TOTAL_USAGE)?.ops)
+    }
+
     fn tx_usage(tx: &impl Readable, records: &Records, key: &[u8]) -> Result<PendingUsage> {
         Ok(Self::tx_get(tx, records, key)?.unwrap_or_default())
     }
@@ -78,12 +83,27 @@ impl DatabaseStorage {
         key: Vec<u8>,
         usage: PendingUsage,
     ) -> Result<()> {
+        let total = key == TOTAL_USAGE;
         if usage == PendingUsage::default() {
             tx.remove(records, key)?;
-            Ok(())
         } else {
-            Self::tx_put(tx, records, key, &usage)
+            Self::tx_put(tx, records, key, &usage)?;
         }
+        if total {
+            tx.keep_pool(records, usage.ops);
+        }
+        Ok(())
+    }
+
+    /// Writes the record of the buffered op `op_id`, whose waits may differ from the stored ones.
+    fn tx_put_record(
+        tx: &mut Tx,
+        records: &Records,
+        op_id: &OpId,
+        record: &PendingRecord,
+    ) -> Result<()> {
+        tx.touch_waits(records, &record.topic_id);
+        Self::tx_put(tx, records, key(&[RECORD, op_id.as_ref()]), record)
     }
 
     fn tx_resolvable(tx: &impl Readable, records: &Records, id: &OpId) -> Result<bool> {
@@ -202,7 +222,7 @@ impl DatabaseStorage {
                 }
             }
         };
-        Self::tx_put(tx, records, key(&[RECORD, op.id.as_ref()]), &record)
+        Self::tx_put_record(tx, records, &op.id, &record)
     }
 
     /// Move the buffered ops of `topic_id` from namespace `store` into `records` in
@@ -309,6 +329,7 @@ impl DatabaseStorage {
             key(&[BY_TOPIC, record.topic_id.as_ref(), op_id.as_ref()]),
         )?;
         tx.remove(records, key(&[READY, op_id.as_ref()]))?;
+        tx.touch_waits(records, &record.topic_id);
         tx.remove(records, key(&[RECORD, op_id.as_ref()]))?;
         tx.remove(records, key(&[PAYLOAD, op_id.as_ref()]))?;
         Ok(())
@@ -339,7 +360,7 @@ impl DatabaseStorage {
             if record.missing.is_empty() {
                 Self::tx_put(tx, records, key(&[READY, waiter.as_ref()]), &())?;
             }
-            Self::tx_put(tx, records, key(&[RECORD, waiter.as_ref()]), &record)?;
+            Self::tx_put_record(tx, records, &waiter, &record)?;
         }
         Ok(())
     }
@@ -506,7 +527,14 @@ impl DatabaseStorage {
         after: Option<&OpId>,
         limit: usize,
     ) -> Result<Vec<(PeerId, Op)>> {
-        let read_tx = self.snapshot()?;
+        let empty = |ops| ops == 0;
+        if (self.cache.as_ref()).is_some_and(|cache| cache.pool(cache.mark()).is_some_and(empty)) {
+            return Ok(Vec::new());
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        if self.pool_at((stamp, &read_tx))? == 0 {
+            return Ok(Vec::new());
+        }
         let start = match after {
             Some(after) => Bound::Excluded(key(&[READY, after.as_ref()])),
             None => Bound::Included(READY.to_vec()),
@@ -571,7 +599,7 @@ impl DatabaseStorage {
             missing,
             charge,
         };
-        Self::tx_put(tx, records, key(&[RECORD, op.id.as_ref()]), &record)
+        Self::tx_put_record(tx, records, &op.id, &record)
     }
 
     /// Stored pool usage in total and for `source_peer`, for tests.

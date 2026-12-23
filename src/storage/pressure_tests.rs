@@ -21,7 +21,7 @@ fn refusal_precedes_encoding() {
     policy.buffer_bytes = 64 * 1024;
     pressure.configure(policy).unwrap();
     let reservation = pressure.begin(false, || Ok((0, 0))).unwrap();
-    let mut tx = Transaction::new(db.transaction().unwrap(), reservation);
+    let mut tx = Transaction::new(db.transaction().unwrap(), reservation, None);
     let value = Value(std::sync::atomic::AtomicUsize::new(0));
     assert!(matches!(
         tx.put(&records, b"large", &value),
