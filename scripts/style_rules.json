@@ -44,17 +44,6 @@
       "source": "STYLE.md section 1 and assignment section 6"
     },
     {
-      "path": "src/storage/database",
-      "members": [
-        "group.rs",
-        "pending.rs",
-        "provisional.rs",
-        "store.rs"
-      ],
-      "reason": "The four backend implementation files form the grouped database domain.",
-      "source": "STYLE.md section 1 and assignment section 6"
-    },
-    {
       "path": "src/storage/memory",
       "members": [
         "budget.rs",
@@ -554,6 +543,7 @@
     "src/iroh/session_tests.rs",
     "src/iroh/exchange_tests.rs",
     "src/oplog/integrity_tests.rs",
+    "src/storage/database/cache_tests.rs",
     "src/storage/pressure_tests.rs",
     "src/sync/tests.rs",
     "src/sync/repair_tests.rs"

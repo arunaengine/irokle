@@ -25,6 +25,8 @@ mod exchange;
 mod fallback;
 #[cfg(feature = "iroh")]
 mod genesis;
+#[cfg(feature = "database")]
+mod held;
 mod history;
 mod holes;
 mod integrated;
