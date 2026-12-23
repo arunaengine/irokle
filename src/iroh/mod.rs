@@ -4285,6 +4285,10 @@ fn other(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Erro
 }
 
 #[cfg(test)]
+#[path = "../tests/push.rs"]
+mod push_tests;
+
+#[cfg(test)]
 #[path = "../tests/scheduler.rs"]
 mod scheduler_tests;
 
