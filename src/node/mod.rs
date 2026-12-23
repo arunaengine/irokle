@@ -1202,6 +1202,7 @@ impl<S: Storage> Irokle<S> {
     ) {
     }
 
+    #[cfg(feature = "database")]
     fn recheck_topic(&self, _topic_id: TopicId, _message: &'static str) {}
 
     fn wake_forwards(&self, _source: PeerId, _topic_id: TopicId) {}

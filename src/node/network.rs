@@ -353,6 +353,7 @@ impl<S: Storage> Irokle<S> {
     }
 
     /// Ask the transport to recheck `topic_id`; `message` reports a failed request.
+    #[cfg(feature = "database")]
     pub(super) fn recheck_topic(&self, topic_id: TopicId, message: &'static str) {
         if let Some(net) = &self.net
             && let Err(error) = net.schedule_topic_recheck(topic_id)

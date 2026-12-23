@@ -260,7 +260,7 @@ fn mixed_stream_apart() {
     known.extend(forked.iter().chain(&losing).cloned());
     let mut messages = vec![
         open(topic_of(&forked)),
-        data(topic_of(&forked), &[fork.clone()]),
+        data(topic_of(&forked), std::slice::from_ref(&fork)),
     ];
     messages.extend([open(topic_of(&winning)), data(topic_of(&winning), &winning)]);
     for ops in &sound {

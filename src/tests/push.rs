@@ -5,7 +5,7 @@ use super::scheduler_tests::{Lookup, client, publish, server, shared_topic};
 use crate::net::iroh::*;
 use crate::sync::SyncData;
 use crate::tests::support::Note;
-use crate::{Ed25519Signer, ReplicationPolicy, Signer, TopicConfig, TopicGenesis, TopicId};
+use crate::{Ed25519Signer, ReplicationPolicy, Signer, TopicGenesis, TopicId};
 
 const TOPICS: usize = 5;
 
