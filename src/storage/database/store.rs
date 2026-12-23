@@ -744,7 +744,7 @@ impl DatabaseStorage {
     }
 
     /// Open a store, stopping its schema 2 upgrade after `steps` steps.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn open_interrupted(path: impl AsRef<Path>, steps: usize) -> Result<()> {
         let db = open_folder(path.as_ref())?;
         let records = db.keyspace("records", records_options())?;
@@ -772,7 +772,7 @@ impl DatabaseStorage {
     }
 
     /// Whether a schema 2 upgrade still has steps left.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn migrating(&self) -> Result<bool> {
         Ok(self.get::<ClockMigration>(CLOCK_MIGRATION)?.is_some())
     }
@@ -3232,6 +3232,7 @@ fn clear_satisfied_tx(tx: &mut Transaction, records: &Keyspace, ack: &PeerAck) -
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "fjall")]
     fn replace_state(
         storage: &crate::storage::database::store::DatabaseStorage,
         topic: &crate::TopicId,

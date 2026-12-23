@@ -248,7 +248,7 @@ impl DatabaseStorage {
 
     /// Every slot in use: whether it clears, the bytes its keyspace counts
     /// and the charge a clearing slot carries.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn slot_bytes(&self) -> Result<Vec<(bool, u64, Option<u64>)>> {
         let tx = self.db.snapshot();
         let mut out = Vec::new();
@@ -481,7 +481,7 @@ impl DatabaseStorage {
     }
 
     /// Stop an activation after its copies, as a crash there would.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn interrupt_activation(&self, provisional: &ProvisionalTopic) {
         let record = self.current_record(provisional).unwrap().unwrap();
         let records = self.slot_records(record.slot).unwrap();

@@ -180,7 +180,7 @@ pub(crate) fn open_database(folder: impl AsRef<std::path::Path>) -> Database {
 }
 
 /// What a database answers once it refuses writes.
-#[cfg(feature = "database")]
+#[cfg(any(feature = "fjall", all(feature = "database", feature = "iroh")))]
 pub(crate) fn refusal() -> commonstorage::Error {
     commonstorage::Error::new(ErrorKind::Refused, "an earlier commit failed")
 }

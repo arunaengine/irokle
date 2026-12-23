@@ -395,15 +395,7 @@ async fn expiry_spares_settled() {
     let [first, second] = topics;
     publish(&bob, first, 1, 1);
     publish(&alice, first, 1, 1);
-    let stalled = alice
-        .open_topic::<Note>(second)
-        .unwrap()
-        .publish(Note {
-            text: "stalled".into(),
-        })
-        .unwrap()
-        .meta
-        .op_id;
+    publish(&alice, second, 1, 1);
     let bob_peer = bob.peer_id();
     let scheduler = &net.resync_scheduler;
     scheduler.schedule_now(bob_peer, first, false);

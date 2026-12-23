@@ -34,6 +34,7 @@ pub(super) struct AdmissionTurn {
 
 impl AdmissionTurn {
     /// Whether the topic's turn is among these.
+    #[cfg(feature = "database")]
     pub(super) fn covers(&self, topic_id: &TopicId) -> bool {
         self.topics.contains(topic_id)
     }
