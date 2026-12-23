@@ -168,11 +168,28 @@ Each peer status reports its state, pending obligations, attempt counters, times
 
 Durable Iroh nodes must reopen the same database path and reuse the same Iroh secret key. The key defines the node's peer identity, so applications should store it through their normal secret-management system and back it up with the database. Never run two stores with one key: restoring an old backup next to a live store forks the writer's actor chain.
 
-`DatabaseStorage::open` syncs operations, topic state, new sync work, seals, evictions and attempt epochs with `SyncAll` before a call returns. Acknowledgements and matching fingerprints of peers, peer statuses and buffered operations need no sync of their own: they reach the disk with the next synced commit. A power loss can take the newest of them, never an operation. The sync work an acknowledgement had cleared then comes back with its loss, and the next exchange with that peer proves and clears it again. Buffered operations were never acknowledged, so a peer sends them again. A lost status only lowers counts in reports. With `Durability::Buffer`, an acknowledgement can precede durability until the application calls `persist`. An uncertain commit returns `Error::ReopenRequired`, and the application must reopen the store before writing again. A schema 1 store is upgraded in bounded steps when it is opened, and an interrupted upgrade continues on the next open.
+`DatabaseStorage::open` syncs operations, topic state, new sync work, seals, evictions and attempt epochs with `SyncAll` before a call returns. Acknowledgements and matching fingerprints of peers, peer statuses and buffered operations need no sync of their own: they reach the disk with the next synced commit. A power loss can take the newest of them, never an operation. The sync work an acknowledgement had cleared then comes back with its loss, and the next exchange with that peer proves and clears it again. Buffered operations were never acknowledged, so a peer sends them again. Peer statuses stay in memory for up to about a second, until another commit takes them along or the resync loop stores them, or the last handle of the store drops. A lost status only lowers counts in reports. With `Durability::Buffer`, an acknowledgement can precede durability until the application calls `persist`. An uncertain commit returns `Error::ReopenRequired`, and the application must reopen the store before writing again. A schema 1 store is upgraded in bounded steps when it is opened, and an interrupted upgrade continues on the next open.
 
 `Irokle::create_events` appends events of many topics in one transaction or none of them. Each `BoundEvent` names the genesis its topic must still have, and the operations are the ones that single publishes would create. The call schedules no replication, so the caller starts the sync. A custom backend without `Storage::put_admitted_batches` refuses events of several topics.
 
 A `DatabaseStorage` that syncs its commits lets admissions that wait at the same time share one disk sync, and it admits the topics of one received stream together. An operation is on disk before anyone can read it.
+
+`DatabaseStorage` holds the state, heads, clock and actor tips of busy topics in memory, at most 64 MiB and 4,096 topics. A commit marks the topics it changes before it is applied, and readers keep only what no commit touched since their snapshot, so a held row equals the stored one. `Irokle::recheck_topics` drops all of them, which finds damage from outside.
+
+### One transaction with rows of the application
+
+`DatabaseStorage::open_shared` opens the store in a database that the application also uses for rows of its own. The names of its keyspaces begin with a prefix, its commits get the durability of the owner, and `StoragePressure::with_upkeep` can name the free space that the upkeep of the whole database needs. Without it, the store counts its own rows.
+
+Created and received events can join a transaction of the application:
+
+1. `Irokle::begin_change` names the topics and waits until no other admission of them runs.
+2. The application opens its `WriteTransaction` after that. `StagedChange::create_events` and `StagedChange::receive_data` decide and write in it, and the application adds its own rows. `receive_data` calls the application with the admitted operations.
+3. The application commits the transaction, at least with `StagedChange::durability`.
+4. `StagedChange::publish` publishes the change in memory, and `PublishedChange::follow_up` wakes the peers.
+
+Nobody sees an event before the commit. A dropped change publishes nothing. A conflict means that the whole decision starts again from the first step, after `StagedChange::refuse` got the error. If a commit was never published, the store reads its topics from the database until it finds the commit there. The Iroh transport stores events in commits of Irokle, unless the node was given a function of the application with `Irokle::with_receiver`. Histories of new topics and operations that waited for a dependency are always stored that way, so an application also has to look for events that it has not applied yet.
+
+`PayloadBatch` packs many payloads into one signed event. The operation id and the position name each payload, so an application can apply, retry or refuse each one on its own. `MAX_EVENT_BYTES` is the largest payload of an event that every topic can sync.
 
 `Irokle::recheck_topics` and the integrity scan check that every stored record and dependency is present. They do not decode and rehash every signed payload, so they are not a cryptographic scrub of a backup.
 
