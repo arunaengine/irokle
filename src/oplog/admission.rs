@@ -29,13 +29,13 @@ enum StoredOp {
 }
 
 /// A validated admission not yet committed, with what follows its commit.
-struct BuiltBatch {
+pub(super) struct BuiltBatch {
     accepted: BTreeSet<OpId>,
-    batch: AdmittedBatch,
-    pending: Vec<(Op, BTreeSet<OpId>)>,
-    projection_epoch: Arc<()>,
-    projections: BTreeMap<OpId, Arc<TopicState>>,
-    projection_tips: BTreeSet<OpId>,
+    pub(super) batch: AdmittedBatch,
+    pub(super) pending: Vec<(Op, BTreeSet<OpId>)>,
+    pub(super) projection_epoch: Arc<()>,
+    pub(super) projections: BTreeMap<OpId, Arc<TopicState>>,
+    pub(super) projection_tips: BTreeSet<OpId>,
 }
 
 impl<S: crate::oplog::Storage> Oplog<S> {
@@ -385,7 +385,11 @@ impl<S: crate::oplog::Storage> Oplog<S> {
 
     /// Caches membership states a committed batch computed. A reset or integrity recheck since
     /// `epoch` must also invalidate these in-flight cache writes.
-    fn keep_projections(&self, epoch: &Arc<()>, projections: BTreeMap<OpId, Arc<TopicState>>) {
+    pub(super) fn keep_projections(
+        &self,
+        epoch: &Arc<()>,
+        projections: BTreeMap<OpId, Arc<TopicState>>,
+    ) {
         if let Ok(mut cache) = self.membership_cache()
             && Arc::ptr_eq(epoch, &cache.epoch)
         {
@@ -409,10 +413,15 @@ impl<S: crate::oplog::Storage> Oplog<S> {
 
     /// The batch that appends all of `ops`, whose signatures the caller checked, to the topic
     /// at `state`. A topic that has moved on is a conflict the caller retries.
-    pub(super) fn append_batch(&self, ops: Vec<Op>, state: &TopicState) -> Result<AdmittedBatch> {
+    pub(super) fn append_batch(
+        &self,
+        ops: Vec<Op>,
+        state: &TopicState,
+        effects: Option<ReceiveEffects<'_>>,
+    ) -> Result<AdmittedBatch> {
         let ids = ops.iter().map(|op| op.id).collect();
         let built = self
-            .build_batch(None, ops, &ids, false, None)?
+            .build_batch(None, ops, &ids, false, effects)?
             .ok_or(Error::AdmissionConflict)?;
         if let Some(dep) = built.pending.iter().find_map(|(_, deps)| deps.first()) {
             return Err(Error::MissingDependency(*dep));
@@ -425,7 +434,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
 
     /// Validate `ops` against the stored topic, or against a fresh topic when
     /// `reset`, and build the batch admission would commit, without writing.
-    fn build_batch(
+    pub(super) fn build_batch(
         &self,
         source_peer: Option<crate::PeerId>,
         ops: Vec<Op>,

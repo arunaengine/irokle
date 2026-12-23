@@ -2,7 +2,7 @@
 //! One admission per topic at a time within an oplog.
 
 use std::collections::BTreeSet;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result, TopicId};
@@ -27,9 +27,16 @@ struct Busy {
 }
 
 /// The turns of one admission, given back together when dropped.
-pub(super) struct AdmissionTurn<'a> {
-    turns: &'a AdmissionTurns,
+pub(super) struct AdmissionTurn {
+    turns: Arc<AdmissionTurns>,
     topics: Vec<TopicId>,
+}
+
+impl AdmissionTurn {
+    /// Whether the topic's turn is among these.
+    pub(super) fn covers(&self, topic_id: &TopicId) -> bool {
+        self.topics.contains(topic_id)
+    }
 }
 
 impl Default for AdmissionTurns {
@@ -48,17 +55,17 @@ impl AdmissionTurns {
     }
 
     /// Waits for the topic's turn; a wait past the patience fails with `AdmissionConflict`.
-    pub(super) fn take(&self, topic_id: TopicId) -> Result<AdmissionTurn<'_>> {
+    pub(super) fn take(self: &Arc<Self>, topic_id: TopicId) -> Result<AdmissionTurn> {
         self.take_all([topic_id].into())
     }
 
     /// Waits for the turns of all `topics` within one patience, and keeps none if it fails.
     /// Every caller takes them in id order and holds no other turn, so no two callers wait
     /// for each other.
-    pub(super) fn take_all(&self, topics: BTreeSet<TopicId>) -> Result<AdmissionTurn<'_>> {
+    pub(super) fn take_all(self: &Arc<Self>, topics: BTreeSet<TopicId>) -> Result<AdmissionTurn> {
         let deadline = Instant::now() + self.patience;
         let mut turn = AdmissionTurn {
-            turns: self,
+            turns: Arc::clone(self),
             topics: Vec::with_capacity(topics.len()),
         };
         let mut busy = self.state.lock().map_err(poisoned)?;
@@ -98,7 +105,7 @@ fn poisoned<T>(_: PoisonError<T>) -> Error {
     Error::Storage("admission turn lock poisoned".into())
 }
 
-impl Drop for AdmissionTurn<'_> {
+impl Drop for AdmissionTurn {
     fn drop(&mut self) {
         let mut busy = self
             .turns
@@ -151,7 +158,7 @@ mod tests {
     /// admission beside the holder, which still gives its turn back.
     #[test]
     fn patience_ends_wait() {
-        let turns = AdmissionTurns::with_patience(Duration::from_millis(10));
+        let turns = Arc::new(AdmissionTurns::with_patience(Duration::from_millis(10)));
         let topic = TopicId::hash(b"turns-patience");
         let held = turns.take(topic).unwrap();
         assert!(matches!(turns.take(topic), Err(Error::AdmissionConflict)));
@@ -164,7 +171,7 @@ mod tests {
     /// ones it had already taken are free again.
     #[test]
     fn failed_wait_frees() {
-        let turns = AdmissionTurns::with_patience(Duration::from_millis(10));
+        let turns = Arc::new(AdmissionTurns::with_patience(Duration::from_millis(10)));
         let mut topics = [TopicId::hash(b"turns-first"), TopicId::hash(b"turns-last")];
         topics.sort();
         let held = turns.take(topics[1]).unwrap();

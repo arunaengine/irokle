@@ -20,14 +20,18 @@ mod genesis;
 mod integrity;
 mod membership;
 mod pending;
+#[cfg(feature = "database")]
+mod staged;
 mod topology;
 mod turns;
 
-pub use creation::BoundEvent;
-pub(crate) use genesis::is_structural_genesis;
 #[cfg(feature = "database")]
 pub(crate) use admission::state_bytes;
+pub use creation::BoundEvent;
+pub(crate) use genesis::is_structural_genesis;
 pub(crate) use integrity::{Holes, Integrity};
+#[cfg(feature = "database")]
+pub(crate) use staged::{StagedOps, StagedTopics};
 pub(crate) use topology::topological_ids;
 pub(crate) use topology::{subset_entries_in, subset_in, topological_subset_entries};
 pub use topology::{topological, topological_subset};

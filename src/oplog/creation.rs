@@ -13,7 +13,8 @@ use crate::oplog::admission::{
 };
 use crate::oplog::membership::{apply_control, materialize_topic_state};
 use crate::oplog::{
-    AdmittedBatch, BatchOverlay, MAX_ADMISSION_RETRIES, OpAdmission, Oplog, conflict_pause,
+    AdmittedBatch, BatchOverlay, MAX_ADMISSION_RETRIES, OpAdmission, Oplog, ReceiveEffects,
+    conflict_pause,
 };
 
 /// The last admitted op of an actor.
@@ -173,7 +174,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             let admitted = topics
                 .iter()
                 .map(|(topic_id, chain)| {
-                    self.chain_events(topic_id, (events, chain), signer, &mut signed)
+                    self.chain_events(topic_id, (events, chain), signer, &mut signed, None)
                 })
                 .collect::<Result<Vec<_>>>()
                 .and_then(|batches| self.storage.put_admitted_batches(batches));
@@ -188,12 +189,13 @@ impl<S: crate::oplog::Storage> Oplog<S> {
 
     /// Signs the events of `topic_id`, which `chain` names, each on top of the one before, and
     /// builds the batch that admits them. `signed` keeps every op for a retry to reuse.
-    fn chain_events(
+    pub(super) fn chain_events(
         &self,
         topic_id: &TopicId,
         (events, chain): (&[BoundEvent], &[usize]),
         signer: &impl Signer,
         signed: &mut [Option<Op>],
+        effects: Option<ReceiveEffects<'_>>,
     ) -> Result<AdmittedBatch> {
         let author = signer.peer_id();
         let actor_id = actor_id_for(*topic_id, author);
@@ -250,7 +252,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             signed[*index] = Some(op.clone());
             ops.push(op);
         }
-        self.append_batch(ops, &state)
+        self.append_batch(ops, &state, effects)
     }
 
     pub(crate) fn create_event_effects<F>(
