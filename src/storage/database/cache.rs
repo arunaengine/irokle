@@ -382,3 +382,168 @@ impl TopicCache {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+impl Entry {
+    fn is_open(&self) -> bool {
+        self.rows.open > 0 || self.waits.open > 0
+    }
+
+    fn weigh(&self) -> usize {
+        let rows = self.rows.value.as_ref().map_or(0, |rows| rows.bytes());
+        let waits = self.waits.value.as_ref().map_or(0, |waits| waits.len());
+        rows.saturating_add(waits.saturating_mul(80))
+    }
+}
+
+impl State {
+    /// Changes the entry of `topic_id` and keeps the head index and the limits right.
+    fn change(&mut self, topic_id: &TopicId, change: impl FnOnce(&mut Entry)) {
+        self.uses += 1;
+        let (uses, removed) = (self.uses, self.removed);
+        let entry = self.topics.entry(*topic_id).or_insert_with(|| Entry {
+            rows: Slot::new(removed),
+            waits: Slot::new(removed),
+            bytes: 0,
+            used: 0,
+            large: 0,
+        });
+        entry.used = uses;
+        for id in entry.rows.value.iter().flat_map(|rows| rows.seen.keys()) {
+            self.heads.remove(id);
+        }
+        change(entry);
+        if self.closed {
+            (entry.rows.value, entry.waits.value) = (None, None);
+        }
+        for id in entry.rows.value.iter().flat_map(|rows| rows.seen.keys()) {
+            self.heads.insert(*id, *topic_id);
+        }
+        let bytes = entry.weigh();
+        self.bytes = self.bytes + bytes - std::mem::replace(&mut entry.bytes, bytes);
+        if self.topics.len() > MAX_TOPICS || self.bytes > MAX_BYTES {
+            self.shrink();
+        }
+    }
+
+    /// Removes the eighth of the entries that was not used for the longest time.
+    fn shrink(&mut self) {
+        let idle = self.topics.iter().filter(|(_, entry)| !entry.is_open());
+        let mut idle = idle
+            .map(|(id, entry)| (entry.used, *id))
+            .collect::<Vec<_>>();
+        idle.sort_unstable();
+        for (_, id) in idle.iter().take(idle.len().div_ceil(8)) {
+            if let Some(entry) = self.topics.remove(id) {
+                self.bytes -= entry.bytes;
+                self.removed = (self.removed).max(entry.rows.stamp).max(entry.waits.stamp);
+                for id in entry.rows.value.iter().flat_map(|rows| rows.seen.keys()) {
+                    self.heads.remove(id);
+                }
+            }
+        }
+    }
+
+    /// Ends dropped changes that `touched`, whose commit began at `begun`, made impossible: it
+    /// wrote heads that they had read before.
+    fn settle_dropped(&mut self, begun: u64, touched: &Touched) {
+        let voided = |dropped: &mut Dropped| {
+            let mut topics = dropped.touched.rows.keys();
+            dropped.mark < begun && topics.any(|id| touched.rows.get(id) == Some(&true))
+        };
+        for dropped in self.dropped.extract_if(.., voided).collect::<Vec<_>>() {
+            self.close(&dropped.touched, None);
+        }
+    }
+
+    /// Takes back the marks of a dropped change, and refuses snapshots older than `mark`.
+    fn close(&mut self, touched: &Touched, mark: Option<u64>) {
+        for topic_id in touched.rows.keys() {
+            self.change(topic_id, |entry| entry.rows.close(mark));
+        }
+        for topic_id in &touched.waits {
+            self.change(topic_id, |entry| entry.waits.close(mark));
+        }
+        if touched.pool {
+            self.pool.close(mark);
+        }
+    }
+}
+
+/// The marks of one transaction. Dropped without an outcome they stay, since nobody knows
+/// whether the transaction still commits, until a later commit makes that impossible.
+pub(in crate::storage) struct Marks {
+    cache: Arc<TopicCache>,
+    begun: u64,
+    touched: Option<Touched>,
+}
+
+impl Marks {
+    /// The transaction was committed, and `kept` are the rows it left.
+    pub(in crate::storage) fn applied(mut self, mut kept: Kept) {
+        let Some(touched) = self.touched.take() else {
+            return;
+        };
+        let mut state = self.cache.lock();
+        state.settle_dropped(self.begun, &touched);
+        state.marks += 1;
+        let (begun, mark) = (self.begun, state.marks);
+        for topic_id in touched.rows.keys() {
+            let rows = kept.rows.remove(topic_id);
+            let fitting = rows.filter(|rows| rows.bytes() <= MAX_TOPIC_BYTES);
+            state.change(topic_id, |entry| entry.rows.end(begun, mark, fitting));
+        }
+        for topic_id in &touched.waits {
+            state.change(topic_id, |entry| entry.waits.end(begun, mark, None));
+        }
+        if touched.pool {
+            let ops = kept.pool.filter(|_| !state.closed);
+            state.pool.end(begun, mark, ops);
+        }
+    }
+
+    /// The transaction certainly changed nothing and is gone.
+    pub(in crate::storage) fn refused(mut self) {
+        let Some(touched) = self.touched.take() else {
+            return;
+        };
+        let mut state = self.cache.lock();
+        state.marks += 1;
+        let (begun, mark) = (self.begun, state.marks);
+        for topic_id in touched.rows.keys() {
+            state.change(topic_id, |entry| entry.rows.end(begun, mark, None));
+        }
+        for topic_id in &touched.waits {
+            state.change(topic_id, |entry| entry.waits.end(begun, mark, None));
+        }
+        if touched.pool {
+            state.pool.end(begun, mark, None);
+        }
+    }
+}
+
+impl Drop for Marks {
+    fn drop(&mut self) {
+        let Some(touched) = self.touched.take() else {
+            return;
+        };
+        let mut state = self.cache.lock();
+        state.marks += 1;
+        let mark = state.marks;
+        if state.dropped.len() >= MAX_DROPPED && !state.closed {
+            tracing::warn!(
+                "too many staged changes were dropped; topic rows are not held any more"
+            );
+            state.closed = true;
+            state.pool.value = None;
+        }
+        if state.closed {
+            // Its slots stay open, and nothing is held that could become wrong.
+            return;
+        }
+        state.dropped.push(Dropped { mark, touched });
+    }
+}
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;
