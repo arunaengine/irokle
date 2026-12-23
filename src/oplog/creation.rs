@@ -16,6 +16,9 @@ use crate::oplog::{
     AdmittedBatch, BatchOverlay, MAX_ADMISSION_RETRIES, OpAdmission, Oplog, conflict_pause,
 };
 
+/// The last admitted op of an actor.
+type Tip = Option<(u64, OpId)>;
+
 /// An event for [`Oplog::create_events`], appended only while its topic's genesis is `genesis`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundEvent {
@@ -347,9 +350,15 @@ impl<S: crate::oplog::Storage> Oplog<S> {
     where
         F: Fn(&Op, &OpMeta, &TopicState) -> Result<AdmissionEffects>,
     {
+        // Read once and handed on, so every check and the commit speak of the same state.
+        let expected_state = self.storage.topic_state(&topic_id)?;
+        let tip = self.storage.actor_tip(&topic_id, &actor_id)?;
         if !matches!(payload, TopicPayload::Genesis(_)) {
-            self.ensure_member(&topic_id, signer.peer_id())?;
-            if self.storage.actor_tip(&topic_id, &actor_id)?.is_none()
+            let state = expected_state.as_ref().ok_or(Error::TopicNotFound)?;
+            if !state.members.contains(&signer.peer_id()) {
+                return Err(Error::NotTopicMember);
+            }
+            if tip.is_none()
                 && self
                     .storage
                     .read_snapshot(|read| read.actor_count(&topic_id))?
@@ -358,8 +367,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
                 return Err(Error::TopicFull);
             }
         }
-        let expected_heads = self.storage.heads(&topic_id)?;
-        let expected_state = self.storage.topic_state(&topic_id)?;
+        let expected_heads = expected_heads(expected_state.as_ref());
         // Checked on the state the commit is bound to: a receive that changes it voids the commit,
         // and the retry checks the genesis it installed.
         if let Some(genesis) = genesis
@@ -368,8 +376,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             return Err(Error::GenesisMoved);
         }
         let op = self.next_local_op(
-            topic_id,
-            actor_id,
+            (topic_id, actor_id, tip),
             expected_heads.clone(),
             payload,
             signer,
@@ -377,7 +384,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         )?;
         let committed = (|| {
             op.validate_frame()?;
-            self.validate_op(&op)?;
+            self.validate_next(&op, expected_state.as_ref(), tip)?;
             let meta = self.meta_for(&op)?;
             self.commit_admission(
                 op.clone(),
@@ -409,13 +416,13 @@ impl<S: crate::oplog::Storage> Oplog<S> {
     where
         F: Fn(&Op, &OpMeta, &TopicState) -> Result<AdmissionEffects>,
     {
-        let expected_heads = self.storage.heads(&topic_id)?;
         let expected_state = self.storage.topic_state(&topic_id)?;
+        let tip = self.storage.actor_tip(&topic_id, &actor_id)?;
+        let expected_heads = expected_heads(expected_state.as_ref());
         // A retry whose bodies did not change reuses the ops signed before.
         let (previous_genesis, previous_event) = signed.take().unzip();
         let genesis_op = self.next_local_op(
-            topic_id,
-            actor_id,
+            (topic_id, actor_id, tip),
             expected_heads.clone(),
             TopicPayload::Genesis(genesis),
             signer,
@@ -443,7 +450,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         let admitted = self.admit_genesis_pair(
             (genesis_op.clone(), genesis_meta),
             event_op.clone(),
-            (expected_heads, expected_state),
+            (expected_heads, expected_state, tip),
             effects,
         );
         if admitted.is_err() {
@@ -457,7 +464,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         &self,
         (genesis_op, genesis_meta): (Op, OpMeta),
         event_op: Op,
-        (expected_heads, expected_state): (BTreeSet<OpId>, Option<TopicState>),
+        (expected_heads, expected_state, tip): (BTreeSet<OpId>, Option<TopicState>, Tip),
         effects: &F,
     ) -> Result<((Op, OpMeta), (Op, OpMeta))>
     where
@@ -466,7 +473,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         let topic_id = genesis_op.signed.body.topic_id;
         let actor_id = genesis_op.signed.body.actor_id;
         genesis_op.validate_frame()?;
-        self.validate_op(&genesis_op)?;
+        self.validate_next(&genesis_op, expected_state.as_ref(), tip)?;
         event_op.validate_frame()?;
 
         let genesis_heads = heads_after(&expected_heads, &genesis_op);
@@ -521,14 +528,12 @@ impl<S: crate::oplog::Storage> Oplog<S> {
 
     fn next_local_op(
         &self,
-        topic_id: TopicId,
-        actor_id: ActorId,
+        (topic_id, actor_id, tip): (TopicId, ActorId, Tip),
         mut deps: BTreeSet<crate::OpId>,
         payload: TopicPayload,
         signer: &impl Signer,
         previous: Option<Op>,
     ) -> Result<Op> {
-        let tip = self.storage.actor_tip(&topic_id, &actor_id)?;
         let (actor_seq, actor_prev) = match tip {
             Some((seq, id)) => (
                 seq.checked_add(1)
@@ -567,14 +572,24 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         Ok(op)
     }
 
+    /// [`Self::validate_next`] against the state and tip the store holds now.
+    #[cfg(test)]
     fn validate_op(&self, op: &Op) -> Result<()> {
+        let body = &op.signed.body;
+        let state = self.storage.topic_state(&body.topic_id)?;
+        let tip = self.storage.actor_tip(&body.topic_id, &body.actor_id)?;
+        self.validate_next(op, state.as_ref(), tip)
+    }
+
+    /// Checks an op this node signed as the next one of its actor after `tip` in the topic at
+    /// `state`.
+    fn validate_next(&self, op: &Op, state: Option<&TopicState>, tip: Tip) -> Result<()> {
         let body = &op.signed.body;
         if body.actor_id != actor_id_for(body.topic_id, body.author) {
             return Err(Error::ActorAuthorMismatch);
         }
         if let TopicPayload::Genesis(genesis) = &body.payload
-            && (genesis.event_type_id.len() > crate::sync::MAX_TYPE_BYTES
-                || self.storage.topic_state(&body.topic_id)?.is_some())
+            && (genesis.event_type_id.len() > crate::sync::MAX_TYPE_BYTES || state.is_some())
         {
             return Err(Error::InvalidGenesis);
         }
@@ -585,8 +600,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         {
             return Err(Error::ActorFork);
         }
-        let expected = self.storage.actor_tip(&body.topic_id, &body.actor_id)?;
-        let (expected_seq, expected_prev) = next_actor_position(expected)?;
+        let (expected_seq, expected_prev) = next_actor_position(tip)?;
         if body.actor_seq != expected_seq {
             return Err(Error::ActorSeqGap {
                 expected: expected_seq,
@@ -602,61 +616,43 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             return Err(Error::ActorPrevMismatch);
         }
         for dep in &body.deps {
-            if self.storage.get_op(dep)?.is_none() {
+            if !self.storage.dep_resolvable(dep)? {
                 return Err(Error::MissingDependency(*dep));
             }
         }
-        match &body.payload {
+        let current = match &body.payload {
             TopicPayload::Genesis(_) => {
-                if body.actor_seq != 1
-                    || body.actor_prev.is_some()
-                    || !body.deps.is_empty()
-                    || self.storage.topic_state(&body.topic_id)?.is_some()
-                {
+                if body.actor_seq != 1 || body.actor_prev.is_some() || !body.deps.is_empty() {
                     return Err(Error::InvalidGenesis);
                 }
+                None
             }
             TopicPayload::Event(envelope) => {
-                let current = self
-                    .storage
-                    .topic_state(&body.topic_id)?
-                    .ok_or(Error::TopicNotFound)?;
+                let current = state.ok_or(Error::TopicNotFound)?;
                 ensure_event_type(&current.event_type_id, &envelope.type_id)?;
-                let author_is_member = if body.deps == current.heads {
-                    current.members.contains(&body.author)
-                } else {
-                    self.state_for_deps(&body.topic_id, &body.deps)?
-                        .members
-                        .contains(&body.author)
-                };
-                if !author_is_member {
-                    return Err(Error::NotTopicMember);
-                }
+                Some(current)
             }
-            TopicPayload::Control(_) => {
-                let current = self
-                    .storage
-                    .topic_state(&body.topic_id)?
-                    .ok_or(Error::TopicNotFound)?;
-                let author_is_member = if body.deps == current.heads {
-                    current.members.contains(&body.author)
-                } else {
-                    self.state_for_deps(&body.topic_id, &body.deps)?
-                        .members
-                        .contains(&body.author)
-                };
-                if !author_is_member {
-                    return Err(Error::NotTopicMember);
-                }
+            TopicPayload::Control(_) => Some(state.ok_or(Error::TopicNotFound)?),
+        };
+        if let Some(current) = current {
+            let author_is_member = if body.deps == current.heads {
+                current.members.contains(&body.author)
+            } else {
+                self.state_for_deps(&body.topic_id, &body.deps)?
+                    .members
+                    .contains(&body.author)
+            };
+            if !author_is_member {
+                return Err(Error::NotTopicMember);
             }
         }
         let mut generation = 0;
         for id in &body.deps {
-            let meta = self
+            let header = self
                 .storage
-                .get_position(id)?
+                .get_header(id)?
                 .ok_or(Error::MissingDependency(*id))?;
-            generation = generation.max(checked_next(meta.generation)?);
+            generation = generation.max(checked_next(header.generation)?);
         }
         if body.generation != generation {
             return Err(Error::GenerationMismatch {
@@ -788,18 +784,11 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             }
         }
     }
+}
 
-    fn ensure_member(&self, topic_id: &TopicId, peer: crate::PeerId) -> Result<()> {
-        let state = self
-            .storage
-            .topic_state(topic_id)?
-            .ok_or(Error::TopicNotFound)?;
-        if state.members.contains(&peer) {
-            Ok(())
-        } else {
-            Err(Error::NotTopicMember)
-        }
-    }
+/// The heads an admission onto `state` expects; a topic without state has none.
+fn expected_heads(state: Option<&TopicState>) -> BTreeSet<OpId> {
+    state.map(|state| state.heads.clone()).unwrap_or_default()
 }
 
 fn heads_after(current: &BTreeSet<crate::OpId>, op: &Op) -> BTreeSet<crate::OpId> {
