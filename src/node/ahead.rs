@@ -31,28 +31,17 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// Validates `op`, without its signature if that was checked ahead. Its id is always
-    /// checked: only a true id proves that this is the op whose signature was checked.
-    pub(super) fn validate(&self, op: &Op) -> Result<()> {
-        if !self.verified.contains(&op.id) {
+    /// Validates `op`, without its signature if that was checked ahead or when `held`, a store
+    /// that knows this id, admitted it. Its id is always checked: only a true id, which covers
+    /// the signature, proves that this is the op whose signature was checked.
+    pub(super) fn validate(&self, op: &Op, held: bool) -> Result<()> {
+        if !held && !self.verified.contains(&op.id) {
             return op.validate();
         }
         if op.id != Op::derive_id(&op.signed)? {
             return Err(Error::InvalidOpId);
         }
         Ok(())
-    }
-
-    /// Checks `ops` with their signatures and returns their serialized size.
-    #[cfg(feature = "iroh")]
-    fn check_ops(&mut self, ops: &[&Op]) -> Result<usize> {
-        let mut bytes = 0;
-        for op in ops {
-            self.validate(op)?;
-            self.verified.insert(op.id);
-            bytes += pending_op_bytes(op)?;
-        }
-        Ok(bytes)
     }
 }
 
@@ -96,7 +85,12 @@ impl<S: Storage> Irokle<S> {
         let mut round = BTreeMap::new();
         let mut round_bytes = 0;
         for (topic_id, genesis, ops) in stored {
-            let Ok(bytes) = ahead.check_ops(&ops) else {
+            let checked = ops.iter().try_fold(0, |bytes, op| {
+                ahead.validate(op, self.holds_op(op)?)?;
+                ahead.verified.insert(op.id);
+                Ok::<_, Error>(bytes + pending_op_bytes(op)?)
+            });
+            let Ok(bytes) = checked else {
                 continue;
             };
             if round.len() == ROUND_TOPICS || round_bytes + bytes > ROUND_BYTES {

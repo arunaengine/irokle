@@ -556,7 +556,7 @@ impl<S: Storage> Irokle<S> {
         }
         let mut verified = BTreeSet::new();
         for op in &data.ops {
-            ahead.validate(op)?;
+            ahead.validate(op, self.holds_op(op)?)?;
             verified.insert(op.id);
         }
         let forwarded = std::cell::RefCell::new(BTreeSet::new());
@@ -606,6 +606,15 @@ impl<S: Storage> Irokle<S> {
             ack: Box::new(ack),
             evictions,
         })
+    }
+
+    /// Whether the store admitted an op under this id. An op ahead of its actor's tip is new, which
+    /// the rows in memory tell.
+    fn holds_op(&self, op: &Op) -> Result<bool> {
+        let body = &op.signed.body;
+        let tip = (self.storage()).actor_tip(&body.topic_id, &body.actor_id)?;
+        Ok(tip.is_some_and(|(seq, _)| seq >= body.actor_seq)
+            && self.storage().get_position(&op.id)?.is_some())
     }
 
     pub fn receive_sync_data_as_local(

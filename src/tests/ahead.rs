@@ -313,6 +313,39 @@ fn mixed_stream_apart() {
     }
 }
 
+/// A stream that arrives again costs no signature check for the ops held already.
+#[tokio::test]
+async fn held_ops_unchecked() {
+    let topics = ["again", "twice"].map(|name| chain(ALICE, &[BOB], name, 3));
+    let known = topics.iter().map(|ops| ops[0].clone()).collect::<Vec<_>>();
+    let messages = topics
+        .iter()
+        .flat_map(|ops| [open(topic_of(ops)), data(topic_of(ops), &ops[1..])])
+        .collect::<Vec<_>>();
+    let alice = iroh::EndpointId::from_bytes(signer(ALICE).peer_id().as_bytes()).unwrap();
+    let checks = || crate::op::VERIFICATIONS.with(std::cell::Cell::get);
+    for joins in [true, false] {
+        let (net, _) = bob(&known, joins).await;
+        let before = checks();
+        net.handle_messages(alice, messages.clone()).unwrap();
+        assert_eq!(checks() - before, 6);
+        let replies = net.handle_messages(alice, messages.clone()).unwrap();
+        assert_eq!(checks() - before, 6);
+        for ops in &topics {
+            assert!(accepted(&replies, topic_of(ops)).is_some());
+        }
+        // The id of a held op does not let other content in.
+        let mut borrowed = messages.clone();
+        let SyncMessage::Data(changed) = &mut borrowed[1] else {
+            panic!("the second message is data");
+        };
+        changed.ops[0].signed.body.generation += 1;
+        let replies = net.handle_messages(alice, borrowed).unwrap();
+        assert!(failed(&replies, topic_of(&topics[0])));
+        net.shutdown().await;
+    }
+}
+
 /// Every signature of a stream is checked once, though its ops are handled twice.
 #[tokio::test]
 async fn signatures_checked_once() {
