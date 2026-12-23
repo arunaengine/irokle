@@ -484,6 +484,8 @@ mod pressure;
 pub use database::DatabaseStorage;
 #[cfg(all(test, feature = "database"))]
 pub(crate) use database::Hook;
+#[cfg(feature = "database")]
+pub(crate) use database::StagedRows;
 #[cfg(all(test, feature = "database"))]
 pub(crate) use database::write_legacy_metas;
 #[cfg(feature = "database")]

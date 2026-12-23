@@ -9,6 +9,7 @@ mod staged;
 pub(super) mod statuses;
 mod store;
 
+pub(crate) use staged::StagedRows;
 pub use store::DatabaseStorage;
 
 #[cfg(test)]

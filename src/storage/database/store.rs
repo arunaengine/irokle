@@ -5,7 +5,7 @@ use std::path::Path;
 
 use commonstorage::{
     ByteView, Compression, Database, DatabaseKind, Durability, ErrorKind, Keyspace,
-    KeyspaceOptions, OpenOptions, Readable, Snapshot,
+    KeyspaceOptions, OpenOptions, Readable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,15 +18,17 @@ use crate::storage::MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS;
 use crate::storage::database::cache::TopicCache;
 use crate::storage::database::group::CommitGroup;
 use crate::storage::database::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
-use crate::storage::pressure::{Pressure, Transaction};
+use crate::storage::database::staged::Reading;
+use crate::storage::database::statuses::StatusBook;
+use crate::storage::pressure::{Pressure, Reservation, Transaction};
 use crate::storage::{
     AckCommit, AdmissionEffects, AdmittedBatch, CounterSnapshot, MAX_PENDING_EVICTIONS,
-    ObligationTarget, OpMeta, OpPosition, PeerAck, ProvisionalTopic, SnapshotRead, StagingLimits,
-    Storage, StorageCounters, SyncObligation, SyncPeerStatus, SyncStatusUpdate, TopicState,
-    TopicView, ack_commit, ack_covers, ack_reached_op, apply_status_update, branch_matches,
-    ensure_deps_resolvable, journalled_eviction, merged_obligation, merged_peer_ack,
-    new_peer_status, peer_departed, pending_op_bytes, settled_obligation, stored_ack_dominates,
-    topic_fingerprint_for, validate_batch, validate_heads,
+    ObligationTarget, OpHeader, OpMeta, OpPosition, PeerAck, ProvisionalTopic, SnapshotRead,
+    StagingLimits, Storage, StorageCounters, SyncObligation, SyncPeerStatus, SyncStatusUpdate,
+    TopicState, TopicView, ack_commit, ack_covers, ack_reached_op, branch_matches,
+    ensure_deps_resolvable, journalled_eviction, merged_obligation, merged_peer_ack, peer_departed,
+    pending_op_bytes, settled_obligation, stored_ack_dominates, topic_fingerprint_for,
+    validate_batch, validate_heads,
 };
 
 #[derive(Clone)]
@@ -46,6 +48,12 @@ pub struct DatabaseStorage {
     pub(super) namespace: Option<Fence>,
     /// Clock nodes loaded or stored recently, shared with every view.
     clocks: std::sync::Arc<crate::clock::store::ClockCache>,
+    /// Rows of busy topics, shared with every facade of the store; `None` for a namespace view.
+    pub(super) cache: Option<std::sync::Arc<TopicCache>>,
+    /// Peer statuses that wait to be stored, shared like `cache`; `None` for a namespace view.
+    pub(super) statuses: Option<std::sync::Arc<StatusBook>>,
+    /// The transaction this store reads through, for a view that decides what is staged there.
+    pub(super) within: Option<std::sync::Arc<commonstorage::WriteTransaction>>,
     /// Admissions that wait for the disk at the same time, shared with every clone.
     group: std::sync::Arc<CommitGroup<Vec<AdmittedBatch>>>,
     /// Pauses, failures and commit races a test injects; empty outside tests.
@@ -370,6 +378,21 @@ impl DatabaseStorage {
         }
     }
 
+    /// This store with the rows held in `cache` instead of the shared ones, reading in `within`
+    /// if that is given. It holds no peer statuses.
+    pub(super) fn reading(
+        &self,
+        cache: Option<std::sync::Arc<TopicCache>>,
+        within: Option<std::sync::Arc<commonstorage::WriteTransaction>>,
+    ) -> Self {
+        Self {
+            cache,
+            within,
+            statuses: None,
+            ..self.clone()
+        }
+    }
+
     /// Pause or fail the named steps of this store and its views.
     #[cfg(test)]
     pub(crate) fn set_hook(&self, hook: impl Fn(Hook) -> Result<()> + Send + Sync + 'static) {
@@ -382,8 +405,11 @@ impl DatabaseStorage {
 
     /// A read snapshot. A namespace view first checks in it that its session
     /// is still registered.
-    pub(super) fn snapshot(&self) -> Result<Snapshot> {
-        let snapshot = self.db.snapshot();
+    pub(super) fn snapshot(&self) -> Result<Reading> {
+        let snapshot = match &self.within {
+            Some(tx) => Reading::Within(std::sync::Arc::clone(tx)),
+            None => Reading::Latest(self.db.snapshot()),
+        };
         if let Some(fence) = &self.namespace {
             Self::check_fence(&snapshot, fence)?;
         }
@@ -811,7 +837,8 @@ impl DatabaseStorage {
                 _ => Error::Database(error),
             })?
             .durability(durability);
-        Ok(Transaction::new(inner, reservation))
+        let tx = Transaction::new(inner, reservation, self.cache.clone());
+        Ok(tx.with_statuses(self.statuses.clone()))
     }
 
     pub(super) fn transaction<R>(&self, f: impl FnMut(&mut Transaction) -> Result<R>) -> Result<R> {
@@ -1143,7 +1170,7 @@ impl DatabaseStorage {
             .map_err(|error| (failed, error))
     }
 
-    fn tx_admit_batch(&self, tx: &mut Transaction, batch: &AdmittedBatch) -> Result<()> {
+    pub(crate) fn tx_admit_batch(&self, tx: &mut Transaction, batch: &AdmittedBatch) -> Result<()> {
         validate_batch(batch)?;
         let AdmittedBatch {
             topic_id,
@@ -1426,6 +1453,78 @@ impl DatabaseStorage {
             }
             Ok(())
         }
+    }
+
+    /// Replaces the topic's chain by `batch` and journals `eviction`, see
+    /// [`Storage::reset_topic_and_admit`].
+    pub(crate) fn tx_reset_admit(
+        &self,
+        tx: &mut Transaction,
+        expected_state: &TopicState,
+        batch: &AdmittedBatch,
+        eviction: Option<&TopicEviction>,
+    ) -> Result<usize> {
+        let topic_id = &batch.topic_id;
+        let sealed = Self::key_id(SEALED_TOPIC_PREFIX, topic_id);
+        if Self::tx_get::<bool>(tx, &self.records, sealed)?.unwrap_or(false) {
+            return Err(Error::TopicSealed);
+        }
+        let heads: BTreeSet<OpId> =
+            Self::tx_get(tx, &self.records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
+        let state = Self::tx_get(tx, &self.records, Self::key_id(b"ts", topic_id))?
+            .map(|state: TopicState| TopicState { heads, ..state });
+        if state.as_ref() != Some(expected_state) {
+            return Err(Error::AdmissionConflict);
+        }
+        let removed = self.tx_reset_topic(tx, topic_id)?;
+        self.tx_admit_batch(tx, batch)?;
+        // The journal entry commits with the reset that made it the only
+        // copy, so no crash point can leave the payloads unrecorded.
+        if let Some((key, eviction)) = journalled_eviction(eviction) {
+            let key = Self::key_id(EVICTION_PREFIX, &key);
+            if Self::tx_get::<TopicEviction>(tx, &self.records, key.as_slice())?.is_none()
+                && Self::tx_eviction_count(tx, &self.records) >= MAX_PENDING_EVICTIONS
+            {
+                return Err(Error::EvictionJournalFull);
+            }
+            Self::tx_put(tx, &self.records, key, eviction)?;
+        }
+        Ok(removed)
+    }
+
+    /// Buffers `op`, see [`Storage::put_pending_bound`].
+    pub(super) fn tx_put_bound(
+        &self,
+        tx: &mut Transaction,
+        source_peer: PeerId,
+        op: &Op,
+        meta: &OpMeta,
+        genesis: Option<OpId>,
+    ) -> Result<()> {
+        let charge = Self::pending_charge(op, meta)?;
+        if let Some(genesis) = genesis {
+            let state: Option<TopicState> =
+                Self::tx_get(tx, &self.records, Self::key_id(b"ts", &meta.topic_id))?;
+            branch_matches(state.as_ref(), Some(genesis))?;
+        }
+        if let Some(fence) = &self.namespace
+            && Self::tx_pending_record(tx, &self.records, &op.id)?.is_none()
+        {
+            let admitted: u64 =
+                Self::tx_get(tx, &self.records, ADMITTED_BYTES)?.unwrap_or_default();
+            Self::tx_staging_quota(tx, fence, &self.limits)?.check(
+                admitted + Self::tx_pending_bytes(tx, &self.records)?,
+                charge,
+            )?;
+        }
+        Self::tx_put_pending(
+            tx,
+            &self.records,
+            source_peer,
+            op,
+            &meta.missing_deps,
+            charge,
+        )
     }
 
     /// Erase a stored op record, leaving its metadata and indexes behind. Tests
@@ -1767,47 +1866,14 @@ impl Storage for DatabaseStorage {
         batch: AdmittedBatch,
         eviction: Option<&TopicEviction>,
     ) -> Result<usize> {
+        if batch.topic_id != *topic_id {
+            return Err(Error::TopicMismatch);
+        }
         // A namespace holds one candidate branch; replacing it is the node's decision.
         if self.namespace.is_some() {
             return Err(Error::StaleIncarnation);
         }
-        self.transaction_once(|tx| {
-            if Self::tx_get::<bool>(
-                tx,
-                &self.records,
-                Self::key_id(SEALED_TOPIC_PREFIX, topic_id),
-            )?
-            .unwrap_or(false)
-            {
-                return Err(Error::TopicSealed);
-            }
-            let current_heads: BTreeSet<OpId> =
-                Self::tx_get(tx, &self.records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
-            let current_topic_state: Option<TopicState> =
-                Self::tx_get::<TopicState>(tx, &self.records, Self::key_id(b"ts", topic_id))?.map(
-                    |mut state| {
-                        state.heads = current_heads;
-                        state
-                    },
-                );
-            if current_topic_state.as_ref() != Some(expected_topic_state) {
-                return Err(Error::AdmissionConflict);
-            }
-            let removed = self.tx_reset_topic(tx, topic_id)?;
-            self.tx_admit_batch(tx, &batch)?;
-            // The journal entry commits with the reset that made it the only
-            // copy, so no crash point can leave the payloads unrecorded.
-            if let Some((key, eviction)) = journalled_eviction(eviction) {
-                let key = Self::key_id(EVICTION_PREFIX, &key);
-                if Self::tx_get::<TopicEviction>(tx, &self.records, key.as_slice())?.is_none()
-                    && Self::tx_eviction_count(tx, &self.records) >= MAX_PENDING_EVICTIONS
-                {
-                    return Err(Error::EvictionJournalFull);
-                }
-                Self::tx_put(tx, &self.records, key, eviction)?;
-            }
-            Ok(removed)
-        })
+        self.transaction_once(|tx| self.tx_reset_admit(tx, expected_topic_state, &batch, eviction))
     }
 
     fn seal_topic(&self, topic_id: &TopicId) -> Result<bool> {
@@ -2125,31 +2191,8 @@ impl Storage for DatabaseStorage {
         meta: OpMeta,
         genesis: Option<OpId>,
     ) -> Result<()> {
-        let charge = Self::pending_charge(&op, &meta)?;
         self.transaction_kind(false, Durability::Buffer, |tx| {
-            if let Some(genesis) = genesis {
-                let state: Option<TopicState> =
-                    Self::tx_get(tx, &self.records, Self::key_id(b"ts", &meta.topic_id))?;
-                branch_matches(state.as_ref(), Some(genesis))?;
-            }
-            if let Some(fence) = &self.namespace
-                && Self::tx_pending_record(tx, &self.records, &op.id)?.is_none()
-            {
-                let admitted: u64 =
-                    Self::tx_get(tx, &self.records, ADMITTED_BYTES)?.unwrap_or_default();
-                Self::tx_staging_quota(tx, fence, &self.limits)?.check(
-                    admitted + Self::tx_pending_bytes(tx, &self.records)?,
-                    charge,
-                )?;
-            }
-            Self::tx_put_pending(
-                tx,
-                &self.records,
-                source_peer,
-                &op,
-                &meta.missing_deps,
-                charge,
-            )
+            self.tx_put_bound(tx, source_peer, &op, &meta, genesis)
         })
     }
     fn pending_waiters(&self, dep_id: &OpId) -> Result<Vec<(PeerId, Op)>> {
