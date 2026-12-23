@@ -179,3 +179,117 @@ fn assert_migration_progress(place: &Place) {
         0
     );
 }
+
+/// A store in a shared database leaves room for the upkeep of its own rows, or for what the
+/// owner names, and not for the rows that others keep there.
+#[test]
+fn foreign_rows_uncounted() {
+    each_database(|place| {
+        let db = place.database();
+        let others = db.keyspace("others", Default::default()).unwrap();
+        for index in 0..64_u32 {
+            // Text that no database makes much smaller.
+            let row = blake3::Hasher::new_keyed(&[7; 32])
+                .update(&index.to_le_bytes())
+                .clone();
+            let mut bytes = vec![0; 64 * 1024];
+            row.finalize_xof().fill(&mut bytes);
+            others
+                .insert(index.to_be_bytes().as_slice(), bytes)
+                .unwrap();
+        }
+        others.flush().unwrap();
+        let foreign = others.disk_bytes();
+        let free = 64 * 1024 * 1024 + 3 * 1024 * 1024;
+        let policy = StoragePressure::default().with_probe(move |_| Ok(free));
+        let open = |prefix: &str, policy: StoragePressure| {
+            let durability = commonstorage::Durability::Buffer;
+            let storage = DatabaseStorage::open_shared(db.clone(), prefix, durability, policy);
+            storage.unwrap()
+        };
+        let create = |storage: &DatabaseStorage, name: &[u8]| {
+            let log = oplog::Oplog::with_storage(storage.clone());
+            let owner = Ed25519Signer::from_bytes(&[1; 32]);
+            let topic = TopicId::hash(name);
+            let actor = actor_id_for(topic, owner.peer_id());
+            let genesis = TopicGenesis::new(Note::TYPE_ID, []);
+            let created = log.create_topic_genesis(topic, actor, genesis, &owner);
+            created.map(|_| storage.topic_state(&topic).unwrap().unwrap())
+        };
+        let shared = open("sync/", policy.clone());
+        db.trim_journal().unwrap();
+        if db.journal_bytes().unwrap() < 1024 * 1024 {
+            create(&shared, b"own rows").unwrap();
+        }
+        let upkeep = policy.clone().with_upkeep(|| Ok(4 * 1024 * 1024));
+        let strict = open("sync/", upkeep);
+        let refused = create(&strict, b"named room");
+        assert!(
+            matches!(refused, Err(Error::StoragePressure(_))),
+            "{refused:?}"
+        );
+        strict
+            .next_attempt_epoch()
+            .expect("recovery has room of its own");
+        let roomy = open("sync/", policy.clone().with_upkeep(|| Ok(0)));
+        create(&roomy, b"no upkeep").unwrap();
+
+        // Without a prefix the whole database is the store's own.
+        if foreign > 3 * 1024 * 1024 {
+            let whole = open("", policy);
+            assert!(matches!(
+                create(&whole, b"whole"),
+                Err(Error::StoragePressure(_))
+            ));
+            assert!(whole.list_topics().unwrap().is_empty());
+        }
+        assert!(!roomy.list_topics().unwrap().is_empty());
+    });
+}
+
+/// A staged change keeps its reservation until its outcome is known, with the rows that the
+/// caller charged for the same commit.
+#[test]
+fn staged_rows_reserved() {
+    each_database(|place| {
+        let db = place.database();
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+        let node = Irokle::with_storage(storage.clone(), NodeConfig::default()).unwrap();
+        let topic = node
+            .create_topic::<Note>(TopicConfig::default())
+            .unwrap()
+            .id();
+        let reserved = || {
+            let usage = storage.storage_usage().unwrap();
+            usage.reserved.values().sum::<u64>()
+        };
+        for publishes in [false, true] {
+            assert_eq!(reserved(), 0);
+            let mut change = node.begin_change([topic]).unwrap();
+            let mut tx = db.transaction().unwrap();
+            assert!(change.charge_rows(1).is_err(), "nothing was staged");
+            let event = crate::BoundEvent {
+                topic_id: topic,
+                actor_id: actor_id_for(topic, node.peer_id()),
+                event: EventEnvelope::encode_event(&Note { text: "x".into() }).unwrap(),
+                genesis: genesis_of(&storage, &topic).unwrap(),
+            };
+            change.create_events(&mut tx, &[event]).unwrap();
+            let staged = reserved();
+            assert!(staged > 0);
+            change.charge_rows(1024 * 1024).unwrap();
+            let caller = storage.storage_usage().unwrap().reserved[&StorageDomain::Caller];
+            assert_eq!(caller, 2 * 1024 * 1024);
+            assert_eq!(reserved(), staged + caller);
+            let too_much = change.charge_rows(1024 * 1024 * 1024);
+            assert!(matches!(too_much, Err(Error::StorageBuffer { .. })));
+            if publishes {
+                tx.commit().unwrap();
+                change.publish().follow_up();
+            }
+        }
+        assert_eq!(reserved(), 0);
+        let committed = storage.storage_usage().unwrap().committed_bytes;
+        assert_eq!(committed[&StorageDomain::Caller], 1024 * 1024);
+    });
+}
