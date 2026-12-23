@@ -44,6 +44,8 @@ const MAX_PEER_CONNECTIONS: usize = 4;
 /// unavailable; this prevents one slow peer from delaying every inbound
 /// connection.
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// How often statuses that no other commit has taken along are looked for.
+const STATUS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RESYNC_PEERS: usize = 8;
 const MAX_RESYNC_TOPICS: usize = 1024;
 const MAX_STREAM_MESSAGES: usize = 4096;
@@ -653,6 +655,13 @@ impl<S: Storage> IrohNet<S> {
         // Awaiting this from inside such a task would wait for itself.
         self.tasks.wait_idle().await;
         self.goals.clear();
+        let shared = Arc::clone(&self.shared);
+        let saved = tokio::task::spawn_blocking(move || shared.node.storage().save_statuses());
+        match saved.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "failed to store peer statuses"),
+            Err(error) => tracing::warn!(%error, "failed to store peer statuses"),
+        }
     }
 
     /// Like [`Self::shutdown`], but gives up waiting after `timeout` and
@@ -964,6 +973,9 @@ impl<S: Storage> IrohNet<S> {
                 tokio::time::Instant::now() + EMPTY_RESYNC_SLEEP,
             ));
             let mut syncs = tokio::task::JoinSet::new();
+            let mut saves = tokio::task::JoinSet::new();
+            let mut save_tick = tokio::time::interval(STATUS_SAVE_INTERVAL);
+            save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 if !dispatch_due_resyncs(&net, &mut syncs, runtime) {
                     break;
@@ -1025,10 +1037,25 @@ impl<S: Storage> IrohNet<S> {
                             tracing::warn!(%error, "resync batch task failed");
                         }
                     }
+                    Some(saved) = saves.join_next(), if !saves.is_empty() => {
+                        if let Ok(Err(error)) = &saved {
+                            tracing::warn!(%error, "failed to store peer statuses");
+                        }
+                    }
+                    // Without other commits nothing else would store the last statuses.
+                    _ = save_tick.tick(), if saves.is_empty() => {
+                        if let Some(current) = net.upgrade()
+                            && current.node.storage().statuses_due()
+                        {
+                            saves.spawn(async move { current.save_statuses().await });
+                        }
+                    }
                     _ = notify.notified() => {}
                     _ = &mut due_sleep => {}
                 }
             }
+            saves.abort_all();
+            while saves.join_next().await.is_some() {}
             syncs.abort_all();
             sweeps.abort_all();
             // Draining lets every aborted batch release its own claims before a
@@ -1248,6 +1275,13 @@ impl<S: Storage> SharedNet<S> {
 }
 
 impl<S: Storage> IrohNet<S> {
+    async fn save_statuses(&self) -> io::Result<()> {
+        self.run_job(Lane::Control, |shared| {
+            (shared.node.storage().save_statuses()).map_err(invalid_data)
+        })
+        .await?
+    }
+
     async fn schedule_startup_resync(self: &Arc<Self>) -> io::Result<usize> {
         self.schedule_sweep().await
     }
