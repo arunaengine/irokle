@@ -3,6 +3,7 @@
 //! `cargo test --features fjall,iroh --lib tests::bench_net::<name> -- --exact --ignored --nocapture`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::address_lookup::memory::MemoryLookup;
@@ -299,7 +300,6 @@ async fn many_topics<S: Store>(topics: usize, ops: usize) -> Run {
         ["control_jobs", "control_wait_us", "control_run_us"],
         ["bulk_jobs", "bulk_wait_us", "bulk_run_us"],
     ]) {
-        use std::sync::atomic::Ordering;
         values.extend(names.into_iter().zip([
             lane.jobs.load(Ordering::Relaxed),
             lane.waited_max_micros.load(Ordering::Relaxed),
@@ -1153,4 +1153,269 @@ async fn frame_admission() {
     report("frame_served", &params, served);
     report("frame_read", &params, read);
     report("embedded_small", &params, embedded);
+}
+
+/// Streams, messages and bytes one side served, and the time each part of serving took.
+#[derive(Default)]
+struct Served {
+    streams: AtomicU64,
+    messages: AtomicU64,
+    bytes: AtomicU64,
+    handle_us: AtomicU64,
+}
+
+/// Serves `net` as an application does that reads the streams itself and hands over all their
+/// messages at once.
+fn serve_embedded(net: Arc<net::IrohNet<DatabaseStorage>>, served: Arc<Served>) {
+    tokio::spawn(async move {
+        while let Some(incoming) = net.endpoint().accept().await {
+            let (net, served) = (net.clone(), served.clone());
+            tokio::spawn(async move {
+                let connection = incoming.await.unwrap();
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let (net, served) = (net.clone(), served.clone());
+                    let peer = connection.remote_id();
+                    tokio::spawn(async move {
+                        let bytes = recv.read_to_end(256 << 20).await.unwrap();
+                        let frames = net::decode_frames(&bytes).unwrap();
+                        let decoded = frames.iter().map(|frame| net::decode_sync_message(frame));
+                        let messages = decoded.collect::<std::io::Result<Vec<_>>>().unwrap();
+                        let count = messages.len() as u64;
+                        let started = Instant::now();
+                        let handled = tokio::task::spawn_blocking(move || {
+                            net.handle_messages(peer, messages)
+                        });
+                        let responses = match handled.await.unwrap() {
+                            Ok(responses) => responses,
+                            Err(error) => {
+                                eprintln!("bench note: a served stream failed: {error}");
+                                return;
+                            }
+                        };
+                        let spent = started.elapsed().as_micros() as u64;
+                        let mut sent = 0;
+                        for message in responses.messages() {
+                            let payload = net::encode_sync_message(message).unwrap();
+                            let frame = net::encode_frame(&payload).unwrap();
+                            sent += frame.len() as u64;
+                            send.write_all(&frame).await.unwrap();
+                        }
+                        send.finish().unwrap();
+                        served.streams.fetch_add(1, Ordering::Relaxed);
+                        let count = count + responses.len() as u64;
+                        served.messages.fetch_add(count, Ordering::Relaxed);
+                        served
+                            .bytes
+                            .fetch_add(sent + bytes.len() as u64, Ordering::Relaxed);
+                        served.handle_us.fetch_add(spent, Ordering::Relaxed);
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// One node of the round workload with its network, as Aruna runs it.
+struct RoundNode {
+    net: Arc<net::IrohNet<DatabaseStorage>>,
+    served: Arc<Served>,
+}
+
+async fn round_node(dir: &Path, lookup: &MemoryLookup, seed: u8) -> RoundNode {
+    let endpoint = bind(lookup, Some(iroh::SecretKey::from_bytes(&[seed; 32])), None).await;
+    let node = DatabaseStorage::builder(dir, &format!("node-{seed}"))
+        .with_iroh_secret_key(endpoint.secret_key())
+        .with_write_concern(WriteConcern::Local)
+        .without_peer_whitelist()
+        .build()
+        .unwrap();
+    lookup.add_endpoint_info(ready_addr(&endpoint).await);
+    let net = Arc::new(net::IrohNet::new(endpoint, node).unwrap());
+    let served = Arc::new(Served::default());
+    serve_embedded(net.clone(), served.clone());
+    net.start_configured_resync_loop().unwrap();
+    RoundNode { net, served }
+}
+
+/// Every node appends `events` events spread over `topics` topics and pushes them to every other
+/// one. `all` lets all nodes do so at once. Values are sums over all nodes for one round.
+async fn sync_round(nodes: u8, topics: usize, events: usize, all: bool) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let lookup = MemoryLookup::new();
+    let mut members = Vec::new();
+    for seed in 0..nodes {
+        members.push(round_node(dir.path(), &lookup, 100 + seed).await);
+    }
+    let peers = members.iter().map(|member| member.net.node().peer_id());
+    let peers = peers.collect::<Vec<_>>();
+    let topic_ids = (0..topics).map(|index| TopicId::hash(format!("round/{index}")));
+    let topic_ids = topic_ids.collect::<Vec<_>>();
+    let first = &members[0].net;
+    for topic_id in &topic_ids {
+        let genesis = TopicGenesis::new(Note::TYPE_ID, peers.iter().copied());
+        let actor = actor_id_for(*topic_id, first.node().peer_id());
+        let oplog = first.node().oplog();
+        oplog
+            .create_topic_genesis(*topic_id, actor, genesis, first.node().signer())
+            .unwrap();
+    }
+    let addr = |seed: u8| {
+        let key = iroh::SecretKey::from_bytes(&[100 + seed; 32]);
+        iroh::EndpointAddr::from(key.public())
+    };
+    for seed in 1..nodes {
+        for result in first.sync_topics_now(addr(seed), &topic_ids).await.values() {
+            result.as_ref().unwrap();
+        }
+    }
+    let whole = |members: &[RoundNode], total: u64| {
+        members.iter().all(|member| {
+            topic_ids.iter().all(|topic_id| {
+                let clock = member.net.node().storage().actor_clock(topic_id).unwrap();
+                clock.iter().map(|(_, seq)| *seq).sum::<u64>() >= total
+            })
+        })
+    };
+    // A first round brings each side what it knows about the other.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    const ROUNDS: usize = 10;
+    let writers = if all { nodes } else { 1 };
+    let per_topic = events / topics;
+    let count = |field: fn(&Served) -> &AtomicU64| {
+        let served = members
+            .iter()
+            .map(|member| field(&member.served).load(Ordering::Relaxed));
+        served.sum::<u64>()
+    };
+    let attempts = || {
+        let nodes = members
+            .iter()
+            .map(|member| member.net.node().storage().attempts());
+        nodes.flatten().sum::<u64>()
+    };
+    let work = || {
+        crate::crypto::WORK
+            .each_ref()
+            .map(|work| work.load(Ordering::Relaxed))
+    };
+    let read = || {
+        let [signed, checked] = work();
+        [
+            count(|served| &served.streams),
+            count(|served| &served.messages),
+            count(|served| &served.bytes),
+            count(|served| &served.handle_us),
+            attempts(),
+            signed,
+            checked,
+        ]
+    };
+    let mut before = [0; 7];
+    let (mut sync_us, mut settled) = (0, 0);
+    let mut started = Instant::now();
+    for round in 0..=ROUNDS {
+        if round == 1 {
+            // The settling round above it does not count.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            (before, sync_us, settled, started) = (read(), 0, 0, Instant::now());
+        }
+        let round_started = Instant::now();
+        let mut syncs = tokio::task::JoinSet::new();
+        for writer in 0..writers {
+            let net = members[usize::from(writer)].net.clone();
+            let topic_ids = topic_ids.clone();
+            let targets = (0..nodes).filter(|seed| *seed != writer).map(addr);
+            let targets = targets.collect::<Vec<_>>();
+            syncs.spawn(async move {
+                let node = net.node().clone();
+                let topics = topic_ids.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut change = node.begin_change(topics.iter().copied()).unwrap();
+                    let mut events = Vec::new();
+                    for topic_id in &topics {
+                        let state = node.storage().topic_state(topic_id).unwrap().unwrap();
+                        for index in 0..per_topic {
+                            let text = format!("{writer}-{round}-{index}-{}", "x".repeat(600));
+                            events.push(crate::BoundEvent {
+                                topic_id: *topic_id,
+                                actor_id: actor_id_for(*topic_id, node.peer_id()),
+                                event: EventEnvelope::encode_event(&Note { text }).unwrap(),
+                                genesis: state.genesis,
+                            });
+                        }
+                    }
+                    let mut tx = node.storage().database().transaction().unwrap();
+                    change.create_events(&mut tx, &events).unwrap();
+                    tx.durability(commonstorage::Durability::Buffer)
+                        .commit()
+                        .unwrap();
+                    drop(change.publish());
+                })
+                .await
+                .unwrap();
+                let started = Instant::now();
+                let mut peers = tokio::task::JoinSet::new();
+                for target in targets {
+                    let (net, topic_ids) = (net.clone(), topic_ids.clone());
+                    peers.spawn(async move { net.push_topics_now(target, &topic_ids).await });
+                }
+                let mut failed = 0;
+                while let Some(results) = peers.join_next().await {
+                    failed += results.unwrap().values().filter(|one| one.is_err()).count();
+                }
+                (started.elapsed().as_micros() as u64, failed as u64)
+            });
+        }
+        while let Some(spent) = syncs.join_next().await {
+            let (spent, failed) = spent.unwrap();
+            sync_us += spent;
+            if failed > 0 {
+                eprintln!("bench note: {failed} topics failed in round {round}");
+            }
+        }
+        let total = 1 + ((round + 1) * per_topic * usize::from(writers)) as u64;
+        assert!(wait_until(CAP, || whole(&members, total)).await);
+        settled += round_started.elapsed().as_micros() as u64;
+    }
+    // What the resync loops do after the last round belongs to the rounds.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ms = millis(started);
+    let after = read();
+    let names = [
+        "streams",
+        "messages",
+        "bytes",
+        "handle_us",
+        "transactions",
+        "signed",
+        "checked",
+    ];
+    let spent = names.into_iter().zip(after.iter().zip(before));
+    let mut values = spent
+        .map(|(name, (after, before))| (name, (after - before) / ROUNDS as u64))
+        .collect::<Vec<_>>();
+    let syncs = ROUNDS as u64 * u64::from(writers);
+    values.push(("sync_us", sync_us / syncs));
+    values.push(("settled_us", settled / ROUNDS as u64));
+    for member in &members {
+        member.net.shutdown().await;
+    }
+    Run {
+        ms,
+        done: true,
+        values,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement, run explicitly"]
+async fn round_cost() {
+    for (nodes, all) in [(2, false), (2, true), (3, false), (3, true)] {
+        let mut runs = Vec::new();
+        for _ in 0..REPS {
+            runs.push(sync_round(nodes, 64, 512, all).await);
+        }
+        let params = format!("backend=fjall nodes={nodes} all={all} topics=64 events=512");
+        report("sync_round", &params, runs);
+    }
 }

@@ -8,6 +8,11 @@ use crate::{
 use ed25519_dalek::{Signature, Signer as DalekSigner, SigningKey, VerifyingKey};
 use serde::Serialize;
 
+/// Signatures this process made and checked, for measurements.
+#[cfg(test)]
+pub(crate) static WORK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub trait Signer: Send + Sync {
     fn peer_id(&self) -> PeerId;
     fn sign(&self, message: &[u8]) -> Result<Signature>;
@@ -61,11 +66,15 @@ impl Signer for Ed25519Signer {
     }
 
     fn sign(&self, message: &[u8]) -> Result<Signature> {
+        #[cfg(test)]
+        WORK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.key.sign(message))
     }
 }
 
 pub fn verify(peer: PeerId, message: &[u8], signature: &Signature) -> Result<()> {
+    #[cfg(test)]
+    WORK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let key = VerifyingKey::from_bytes(peer.as_bytes()).map_err(|_| Error::InvalidPublicKey)?;
     if key.is_weak() {
         return Err(Error::InvalidPublicKey);
