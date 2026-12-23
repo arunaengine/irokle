@@ -102,6 +102,9 @@ impl Default for PublishOptions {
     }
 }
 
+/// Admits sync data in place of a node, see [`Irokle::with_receiver`].
+type DataReceiver<S> = dyn Fn(&Irokle<S>, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync;
+
 #[derive(Clone)]
 pub struct Irokle<S: Storage = MemoryStorage> {
     oplog: Oplog<S>,
@@ -110,6 +113,7 @@ pub struct Irokle<S: Storage = MemoryStorage> {
     peer_whitelist: Arc<RwLock<Option<BTreeSet<PeerId>>>>,
     peer_health: Arc<PeerHealthStore>,
     bootstraps: Arc<bootstrap::Bootstraps>,
+    receiver: Option<Arc<DataReceiver<S>>>,
     #[cfg(feature = "iroh")]
     net: Option<Arc<crate::net::IrohNet<S>>>,
 }
@@ -134,6 +138,7 @@ impl<S: Storage> Irokle<S> {
             peer_whitelist: Arc::new(RwLock::new(config.peer_whitelist.clone())),
             peer_health: Arc::new(PeerHealthStore::default()),
             bootstraps: Arc::default(),
+            receiver: None,
             config,
             #[cfg(feature = "iroh")]
             net: None,
@@ -145,6 +150,17 @@ impl<S: Storage> Irokle<S> {
 
     pub fn storage(&self) -> &S {
         self.oplog.storage()
+    }
+
+    /// The same node handing all sync data it is sent, also by the transport, to `receive`, which
+    /// can store it together with rows of the application. The node given to `receive` admits by
+    /// itself, as for data of an unknown topic. An ack must speak only for committed data.
+    pub fn with_receiver(
+        mut self,
+        receive: impl Fn(&Self, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync + 'static,
+    ) -> Self {
+        self.receiver = Some(Arc::new(receive));
+        self
     }
 
     /// The oplog this node admits through. Local writes made with it wait for a
@@ -526,6 +542,11 @@ impl<S: Storage> Irokle<S> {
         data: SyncData,
         ahead: &Ahead,
     ) -> Result<ReceiveOutcome> {
+        if let Some(receive) = &self.receiver {
+            let mut node = self.clone();
+            node.receiver = None;
+            return receive(&node, source_peer_id, data);
+        }
         // Verify each op once up front; staging and the real admission below
         // reuse the result instead of re-running the ed25519 verification.
         for op in &data.ops {

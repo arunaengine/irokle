@@ -68,7 +68,8 @@ impl<S: Storage> Irokle<S> {
         qualifies: impl Fn(&TopicState) -> bool,
     ) -> Ahead {
         let mut ahead = Ahead::default();
-        if !self.storage().shares_syncs() {
+        // A receiver of the application admits every message itself.
+        if self.receiver.is_some() || !self.storage().shares_syncs() {
             return ahead;
         }
         let mut topics = BTreeMap::<TopicId, Vec<&Op>>::new();
