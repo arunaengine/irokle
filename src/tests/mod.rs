@@ -45,6 +45,8 @@ mod provisional;
 mod requests;
 mod slices;
 mod snapshot;
+#[cfg(feature = "database")]
+mod staged;
 mod staging;
 mod storage;
 #[cfg(all(feature = "fjall", target_os = "linux", target_pointer_width = "64"))]
