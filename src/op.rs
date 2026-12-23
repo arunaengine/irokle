@@ -78,7 +78,11 @@ impl Op {
     }
 
     pub fn sign(body: OpBody, signer: &impl Signer) -> Result<Self> {
-        Self::new(SignedOp::sign(body, signer)?)
+        let op = Self::new(SignedOp::sign(body, signer)?)?;
+        if !signer.always_valid() {
+            op.signed.verify()?;
+        }
+        Ok(op)
     }
 
     pub fn derive_id(signed: &SignedOp) -> Result<OpId> {

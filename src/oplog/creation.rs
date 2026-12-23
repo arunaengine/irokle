@@ -243,7 +243,6 @@ impl<S: crate::oplog::Storage> Oplog<S> {
                 Some(op) => op,
                 None => {
                     let op = Op::sign(body, signer)?;
-                    op.validate()?;
                     op
                 }
             };
@@ -445,7 +444,6 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             Some(op) => op,
             None => {
                 let op = Op::sign(event_body, signer)?;
-                op.validate()?;
                 op
             }
         };
@@ -570,7 +568,6 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             return Ok(op);
         }
         let op = Op::sign(body, signer)?;
-        op.validate()?;
         Ok(op)
     }
 
@@ -866,6 +863,43 @@ mod tests {
             self.signed.fetch_add(1, Ordering::SeqCst);
             self.inner.sign(message)
         }
+    }
+
+    /// Signs another message than the one it is given.
+    struct WrongSigner(Ed25519Signer);
+
+    impl Signer for WrongSigner {
+        fn peer_id(&self) -> PeerId {
+            self.0.peer_id()
+        }
+
+        fn sign(&self, _: &[u8]) -> Result<Signature> {
+            self.0.sign(b"another message")
+        }
+    }
+
+    /// The crate's own key signs validly, so its ops are not checked again. A signature that any
+    /// other signer returns is checked before the op is stored.
+    #[test]
+    fn own_signature_trusted() {
+        let owner = Ed25519Signer::from_bytes(&[82; 32]);
+        let topic = TopicId::hash(b"own-signature-trusted");
+        let actor = actor_id_for(topic, owner.peer_id());
+        let log = Oplog::new();
+        let genesis = TopicGenesis::new("test.note", []);
+        let checked = || crate::op::VERIFICATIONS.with(std::cell::Cell::get);
+        let before = checked();
+        log.create_topic_genesis(topic, actor, genesis, &owner)
+            .unwrap();
+        let op = log.create_event_op(topic, actor, note(0), &owner).unwrap();
+        assert_eq!(checked(), before);
+        op.validate().unwrap();
+
+        let wrong = WrongSigner(owner);
+        let refused = log.create_event_op(topic, actor, note(1), &wrong);
+        assert!(matches!(refused, Err(Error::InvalidSignature)));
+        let tip = log.storage.actor_tip(&topic, &actor).unwrap();
+        assert_eq!(tip, Some((op.signed.body.actor_seq, op.id)));
     }
 
     /// A second op at a held actor position is a fork; the holder itself is not.

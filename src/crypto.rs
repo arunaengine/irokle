@@ -16,6 +16,11 @@ pub(crate) static WORK: [std::sync::atomic::AtomicU64; 2] =
 pub trait Signer: Send + Sync {
     fn peer_id(&self) -> PeerId;
     fn sign(&self, message: &[u8]) -> Result<Signature>;
+    /// Whether every signature is valid for [`Self::peer_id`] by construction. The ops of any
+    /// other signer are checked before they are stored.
+    fn always_valid(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -69,6 +74,10 @@ impl Signer for Ed25519Signer {
         #[cfg(test)]
         WORK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.key.sign(message))
+    }
+
+    fn always_valid(&self) -> bool {
+        true
     }
 }
 
