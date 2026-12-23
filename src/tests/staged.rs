@@ -632,6 +632,8 @@ fn parallel_changes(place: &Place, durability: Durability, events: usize) {
         reader.join().unwrap();
         appended
     });
+    // A failed write leaves its op buffered for a later pass, so the last one meets no failure.
+    node.storage().set_hook(|_| Ok(()));
     node.oplog().reconcile_pending_ops().unwrap();
     let mut stored = 0;
     for topic in &topics {
