@@ -243,6 +243,8 @@ pub(crate) enum GatePoint {
     Tip(TopicId),
     PeerAck(PeerId),
     Topics,
+    /// The end of a snapshot read, when others can read again.
+    Snapshot,
     /// An admission write of the topic, before it reaches the store.
     Admit(TopicId),
     /// A discard of a namespace of the topic, before it reaches the store.
@@ -678,12 +680,14 @@ impl<S: Storage> Storage for StaleReadStorage<S> {
         &self,
         read: impl FnOnce(&dyn crate::storage::SnapshotRead) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        self.inner.read_snapshot(|inner| {
+        let answer = self.inner.read_snapshot(|inner| {
             read(&StaleSnapshot {
                 read: inner,
                 hooks: self,
             })
-        })
+        });
+        self.gate_read(GatePoint::Snapshot);
+        answer
     }
     fn put_admitted_batch(&self, batch: crate::storage::AdmittedBatch) -> Result<(), Error> {
         self.admission_faults(&batch)?;

@@ -66,6 +66,9 @@ const RESYNC_PROGRESS_TURN: Duration = Duration::ZERO;
 /// it reports what it reached. Bounds the caller's wait instead of paging on
 /// until the peer stops publishing.
 const SYNC_NOW_PAGES: usize = 64;
+/// Bytes of own ops that the first message to a peer brings along, over all its topics. What
+/// does not fit follows as pages.
+const FIRST_OPS_BYTES: usize = 8 * 1024 * 1024;
 /// Staging receipts remembered per peer and topic, oldest dropped first.
 const MAX_BOOTSTRAP_RECEIPTS: usize = 1024;
 const RECEIPT_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -1528,6 +1531,26 @@ impl<S: Storage> IrohNet<S> {
         peer: iroh::EndpointAddr,
         topic_ids: &[crate::TopicId],
     ) -> BTreeMap<crate::TopicId, io::Result<()>> {
+        self.exchange_topics(peer, topic_ids, false).await
+    }
+
+    /// Brings one peer the ops this node wrote to `topic_ids`, and asks for nothing back: a topic
+    /// is `Ok` once the peer confirmed them, which takes one exchange unless the peer lacks what
+    /// they depend on. Other results are those of [`Self::sync_topics_now`].
+    pub async fn push_topics_now(
+        &self,
+        peer: iroh::EndpointAddr,
+        topic_ids: &[crate::TopicId],
+    ) -> BTreeMap<crate::TopicId, io::Result<()>> {
+        self.exchange_topics(peer, topic_ids, true).await
+    }
+
+    async fn exchange_topics(
+        &self,
+        peer: iroh::EndpointAddr,
+        topic_ids: &[crate::TopicId],
+        push: bool,
+    ) -> BTreeMap<crate::TopicId, io::Result<()>> {
         let _task = match self.tasks.enter() {
             Ok(task) => task,
             Err(error) => {
@@ -1575,7 +1598,9 @@ impl<S: Storage> IrohNet<S> {
             if paging.is_empty() {
                 break;
             }
-            let mut outcomes = self.run_topic_batch(peer.clone(), &paging, None).await;
+            let mut outcomes = self
+                .run_topic_batch(peer.clone(), &paging, None, push)
+                .await;
             for topic_id in std::mem::take(&mut paging) {
                 let result = outcomes.results.remove(&topic_id).unwrap_or(Ok(()));
                 let advancing = outcomes.advanced.contains(&topic_id);
@@ -1788,7 +1813,7 @@ impl<S: Storage> IrohNet<S> {
         let remote_peer_id = peer_from_endpoint(peer.id);
         let endpoint_id = peer.id;
         let outcomes = self
-            .run_topic_batch(peer, topic_ids, Some((lease, runtime)))
+            .run_topic_batch(peer, topic_ids, Some((lease, runtime)), false)
             .await;
         let noted = outcomes
             .results
@@ -1896,31 +1921,35 @@ impl<S: Storage> IrohNet<S> {
     }
 
     /// Syncs topic_ids through batched fingerprint, data/request and ACK
-    /// exchanges, returning one outcome per topic.
+    /// exchanges, returning one outcome per topic. A `push` ends for a topic once
+    /// the peer holds what this node wrote to it.
     async fn run_topic_batch(
         &self,
         peer: iroh::EndpointAddr,
         topic_ids: &[crate::TopicId],
         mut settle: Option<(&mut ResyncLease, IrohRuntimeConfig)>,
+        push: bool,
     ) -> BatchOutcomes {
         let remote_peer_id = peer_from_endpoint(peer.id);
         let mut outcomes = BTreeMap::new();
         let mut advanced = BTreeSet::new();
         let mut settled = BTreeSet::new();
 
-        let mut fingerprints = BTreeMap::new();
-        let mut request = Vec::with_capacity(topic_ids.len() * 2);
+        let mut firsts = BTreeMap::new();
+        let mut request = Vec::with_capacity(topic_ids.len() * 3);
         let topics = topic_ids.to_vec();
         let prepared = self
             .run_job(Lane::Control, move |shared| {
+                // The answers to an open, its data and its fingerprint must fit the stream too.
+                let mut room = match topics.len() <= shared.limits.batch_messages / 2 {
+                    true => FIRST_OPS_BYTES.min(shared.limits.bytes / 2),
+                    false => 0,
+                };
                 topics
                     .into_iter()
                     .map(|topic_id| {
-                        let prepared = shared
-                            .node
-                            .sync_fingerprint(topic_id)
-                            .map(|fingerprint| (shared.node.sync_open(topic_id), fingerprint));
-                        (topic_id, prepared)
+                        let first = shared.first_messages(remote_peer_id, topic_id, &mut room);
+                        (topic_id, first)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1936,17 +1965,19 @@ impl<S: Storage> IrohNet<S> {
         };
         for (topic_id, prepared) in prepared {
             match prepared {
-                Ok((open, fingerprint)) => {
-                    request.push(SyncMessage::Open(open));
-                    fingerprints.insert(topic_id, fingerprint.fingerprint);
-                    request.push(SyncMessage::Fingerprint(fingerprint));
+                Ok((_, first)) if push && first.confirmed => {
+                    outcomes.insert(topic_id, Ok(()));
+                }
+                Ok((messages, first)) => {
+                    request.extend(messages);
+                    firsts.insert(topic_id, first);
                 }
                 Err(error) => {
-                    outcomes.insert(topic_id, Err(invalid_data(error)));
+                    outcomes.insert(topic_id, Err(error));
                 }
             }
         }
-        if fingerprints.is_empty() {
+        if firsts.is_empty() {
             return BatchOutcomes::new(outcomes, advanced, settled);
         }
         let (responses, charge) = match self
@@ -1956,36 +1987,46 @@ impl<S: Storage> IrohNet<S> {
         {
             Ok(responses) => responses,
             Err(error) => {
-                for topic_id in fingerprints.keys() {
+                for topic_id in firsts.keys() {
                     outcomes.insert(*topic_id, Err(clone_error(&error)));
                 }
                 return BatchOutcomes::new(outcomes, advanced, settled);
             }
         };
+        drop(request);
 
-        let mut matching = BTreeMap::new();
+        let mut matching = BTreeSet::new();
         let mut summaries = BTreeMap::new();
+        let mut acks = Vec::new();
         for response in responses {
             match response {
                 SyncMessage::Fingerprint(remote) => {
-                    if fingerprints.get(&remote.topic_id) != Some(&remote.fingerprint) {
-                        continue;
+                    if firsts.get(&remote.topic_id).map(|first| first.fingerprint)
+                        == Some(remote.fingerprint)
+                    {
+                        matching.insert(remote.topic_id);
                     }
-                    matching.insert(remote.topic_id, remote.fingerprint);
                 }
-                SyncMessage::Summary(summary) if fingerprints.contains_key(&summary.topic_id) => {
+                SyncMessage::Summary(summary) if firsts.contains_key(&summary.topic_id) => {
                     summaries.insert(summary.topic_id, summary);
                 }
-                SyncMessage::Failure(failure) if fingerprints.contains_key(&failure.topic_id) => {
+                SyncMessage::Failure(failure) if firsts.contains_key(&failure.topic_id) => {
                     outcomes.insert(failure.topic_id, Err(topic_failed(&failure)));
                     summaries.remove(&failure.topic_id);
                 }
+                SyncMessage::Ack(ack)
+                    if firsts.contains_key(&ack.topic_id) && ack.peer_id == remote_peer_id =>
+                {
+                    acks.push(ack);
+                }
+                // The peer only staged the ops, and its summary says how far it got.
+                SyncMessage::Receipt(receipt) if firsts.contains_key(&receipt.topic_id) => {}
                 other => {
                     let error = invalid_data(format!(
                         "unexpected sync response {}",
                         _message_type_name(&other)
                     ));
-                    for topic_id in fingerprints.keys() {
+                    for topic_id in firsts.keys() {
                         outcomes
                             .entry(*topic_id)
                             .or_insert_with(|| Err(clone_error(&error)));
@@ -1997,41 +2038,17 @@ impl<S: Storage> IrohNet<S> {
         // Two identically damaged stores still match, so the local integrity
         // check decides whether a matching fingerprint counts as synced.
         let held_charge = Arc::clone(&charge);
+        let topics = firsts.keys().copied().collect::<Vec<_>>();
         let decided = self
             .run_job(Lane::Control, move |shared| {
-                let (whole, damaged) =
-                    matching
-                        .into_iter()
-                        .partition::<BTreeMap<_, _>, _>(|(topic_id, _)| {
-                            shared.topic_is_whole(*topic_id)
-                        });
-                let incomplete = "local topic is incomplete despite a matching fingerprint";
-                let recorded = shared.node.record_fingerprints(remote_peer_id, whole);
-                let decided = recorded
-                    .into_iter()
-                    .map(|(topic_id, matched)| {
-                        let outcome = match matched.map_err(invalid_data) {
-                            Ok(true) => Ok(()),
-                            Ok(false) => {
-                                Err(invalid_data("topic changed during fingerprint exchange"))
-                            }
-                            Err(error) => Err(error),
-                        };
-                        (topic_id, outcome)
-                    })
-                    .chain(
-                        damaged
-                            .into_keys()
-                            .map(|topic_id| (topic_id, Err(invalid_data(incomplete)))),
-                    )
-                    .collect::<Vec<_>>();
+                let decided = shared.settle_firsts(remote_peer_id, firsts, &matching, &acks, push);
                 (decided, held_charge)
             })
             .await;
         let decided = match decided {
             Ok((decided, _held_charge)) => decided,
             Err(error) => {
-                for topic_id in fingerprints.keys() {
+                for topic_id in &topics {
                     outcomes
                         .entry(*topic_id)
                         .or_insert_with(|| Err(clone_error(&error)));
@@ -2041,9 +2058,9 @@ impl<S: Storage> IrohNet<S> {
         };
         for (topic_id, outcome) in decided {
             summaries.remove(&topic_id);
-            outcomes.insert(topic_id, outcome);
+            outcomes.entry(topic_id).or_insert(outcome);
         }
-        for topic_id in fingerprints.keys() {
+        for topic_id in &topics {
             if !outcomes.contains_key(topic_id) && !summaries.contains_key(topic_id) {
                 outcomes
                     .entry(*topic_id)
@@ -2126,6 +2143,153 @@ impl<S: Storage> IrohNet<S> {
 }
 
 impl<S: Storage> SharedNet<S> {
+    /// The first messages about one topic: its open, the ops this node wrote since the last proof
+    /// of what the peer holds, and the fingerprint of the state with them. Ops of others are left
+    /// out, since who wrote them brings them, and take at most `room`.
+    fn first_messages(
+        &self,
+        peer_id: PeerId,
+        topic_id: crate::TopicId,
+        room: &mut usize,
+    ) -> io::Result<(Vec<SyncMessage>, FirstState)> {
+        let own = crate::actor_id_for(topic_id, self.node.peer_id());
+        let read = self.node.storage().read_snapshot(|read| {
+            let Some(view) = read.topic_view(&topic_id, Some(&peer_id))? else {
+                return Ok(None);
+            };
+            let integrity = self.node.integrity_in(read, &view)?;
+            if !integrity.is_complete() {
+                return Ok(None);
+            }
+            let fingerprint = crate::sync::digest_for(&view, &integrity)?;
+            let genesis = Some(view.state.genesis);
+            let seq = view.clock.get(&own);
+            let members = &view.state.members;
+            let shared = members.contains(&peer_id) && members.contains(&self.node.peer_id());
+            let known = (view.ack.as_ref()).filter(|ack| shared && ack.genesis == genesis);
+            let known = known.map(|ack| ack.clock.get(&own));
+            let mut ops = Vec::new();
+            for (_, op_id) in match known {
+                Some(after) if after < seq => {
+                    read.actor_range(&topic_id, &own, after, MAX_DATA_OPS)?
+                }
+                _ => Vec::new(),
+            } {
+                let Some(op) = read.get_op(&op_id)? else {
+                    break;
+                };
+                let bytes = postcard::experimental::serialized_size(&op)?;
+                if bytes > *room {
+                    break;
+                }
+                *room -= bytes;
+                ops.push(op);
+            }
+            let proof = (shared && integrity.certifies(&view)).then(|| crate::storage::PeerAck {
+                peer_id,
+                topic_id,
+                genesis,
+                heads: view.state.heads.clone(),
+                clock: view.clock.clone(),
+            });
+            let first = FirstState {
+                fingerprint,
+                proof,
+                own: Some((view.state.genesis, own, seq)),
+                confirmed: known.is_some_and(|known| known >= seq),
+            };
+            Ok(Some((view.state.event_type_id, ops, first)))
+        });
+        let (event_type_id, ops, first) = match read.map_err(invalid_data)? {
+            Some(read) => read,
+            // The scan of the topic ends before its fingerprint says anything.
+            None => {
+                let fingerprint = self.node.sync_fingerprint(topic_id).map_err(invalid_data)?;
+                let first = FirstState {
+                    fingerprint: fingerprint.fingerprint,
+                    proof: None,
+                    own: None,
+                    confirmed: false,
+                };
+                let open = SyncMessage::Open(self.node.sync_open(topic_id));
+                return Ok((vec![open, SyncMessage::Fingerprint(fingerprint)], first));
+            }
+        };
+        let open =
+            crate::sync::SyncEngine::<S>::open(topic_id, self.node.peer_id(), Some(event_type_id));
+        let mut messages = vec![SyncMessage::Open(open)];
+        messages.extend(crate::net::sync_data_page(topic_id, ops, 1, usize::MAX)?.messages);
+        messages.push(SyncMessage::Fingerprint(crate::sync::SyncFingerprint {
+            topic_id,
+            fingerprint: first.fingerprint,
+        }));
+        Ok((messages, first))
+    }
+
+    /// Stores what the answers to the first messages prove, in one commit, and returns the topics
+    /// that are done: those whose fingerprints match, and in a `push` those whose own ops the
+    /// peer holds. An equal fingerprint proves the state it was made of, whatever came since.
+    fn settle_firsts(
+        &self,
+        peer_id: PeerId,
+        firsts: BTreeMap<crate::TopicId, FirstState>,
+        matching: &BTreeSet<crate::TopicId>,
+        acks: &[crate::sync::SyncAck],
+        push: bool,
+    ) -> Vec<(crate::TopicId, io::Result<()>)> {
+        let mut decided = Vec::new();
+        let mut proofs = Vec::new();
+        let mut unproven = BTreeMap::new();
+        let mut pushed = Vec::new();
+        for (topic_id, first) in firsts {
+            match (matching.contains(&topic_id), first.proof, first.own) {
+                (true, Some(proof), _) => proofs.push(proof),
+                (true, None, _) if self.topic_is_whole(topic_id) => {
+                    unproven.insert(topic_id, first.fingerprint);
+                }
+                (true, None, _) => {
+                    let incomplete = "local topic is incomplete despite a matching fingerprint";
+                    decided.push((topic_id, Err(invalid_data(incomplete))));
+                }
+                (false, _, Some(own)) if push => pushed.push((topic_id, own)),
+                (false, ..) => {}
+            }
+        }
+        let topics = proofs.iter().map(|proof| proof.topic_id);
+        let topics = topics.collect::<Vec<_>>();
+        let (acked, proven) = self.node.settle_evidence(acks, proofs);
+        for (ack, result) in acks.iter().zip(acked) {
+            if let Err(error) = result {
+                decided.push((ack.topic_id, Err(invalid_data(error))));
+            }
+        }
+        for (topic_id, result) in topics.into_iter().zip(proven) {
+            decided.push((topic_id, result.map_err(invalid_data)));
+        }
+        for (topic_id, matched) in self.node.record_fingerprints(peer_id, unproven) {
+            let outcome = match matched.map_err(invalid_data) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(invalid_data("topic changed during fingerprint exchange")),
+                Err(error) => Err(error),
+            };
+            decided.push((topic_id, outcome));
+        }
+        for (topic_id, (genesis, own, seq)) in pushed {
+            match self.node.storage().peer_ack(&peer_id, &topic_id) {
+                Ok(ack) => {
+                    let holds = ack.is_some_and(|ack| {
+                        ack.genesis == Some(genesis) && ack.clock.get(&own) >= seq
+                    });
+                    if holds {
+                        decided.push((topic_id, Ok(())));
+                    }
+                }
+                Err(error) => decided.push((topic_id, Err(invalid_data(error)))),
+            }
+        }
+        decided
+    }
+
     /// Plans topics from `queue`, after `held`, into one group that fits a
     /// stream. The first planned topic that does not fit is returned as `next`
     /// with the unplanned rest, so planning never runs ahead of sending.
@@ -3672,6 +3836,18 @@ impl BatchOutcomes {
     }
 }
 
+/// The state of a topic that its first messages to a peer describe.
+struct FirstState {
+    fingerprint: [u8; 32],
+    /// What the peer holds if its fingerprint is equal. `None` for a topic that is not whole or
+    /// not shared with the peer.
+    proof: Option<crate::storage::PeerAck>,
+    /// The branch, and this node's actor with its position there.
+    own: Option<(crate::OpId, crate::ActorId, u64)>,
+    /// Whether the peer had proven before that it holds everything this node wrote.
+    confirmed: bool,
+}
+
 /// What the responses to one batch stream settled.
 struct BatchReplies {
     acks: Vec<crate::sync::SyncAck>,
@@ -5183,11 +5359,10 @@ mod tests {
             .receive_sync_data_from(alice.peer_id(), crate::sync::SyncData { topic_id, ops })
             .unwrap();
 
-        // The older attempt pauses while preparing its fingerprints, at the open's
-        // live state read after the digest's snapshot, so the newer one can read.
+        // The older attempt pauses once it has read its first messages, so the newer one can read.
         let gate = Arc::new(Gate::default());
         let release = gate.releaser();
-        storage.arm_read_after(GatePoint::Topic(topic_id), 1, Arc::clone(&gate));
+        storage.arm_read(GatePoint::Snapshot, Arc::clone(&gate));
         let older = {
             let net = Arc::clone(&bob_net);
             let addr = alice_addr.clone();

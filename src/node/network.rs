@@ -316,6 +316,14 @@ impl<S: Storage> Irokle<S> {
         self.sync.record_fingerprints(peer_id, fingerprints)
     }
 
+    pub(crate) fn settle_evidence(
+        &self,
+        acks: &[crate::sync::SyncAck],
+        proofs: Vec<crate::storage::PeerAck>,
+    ) -> (Vec<Result<()>>, Vec<Result<()>>) {
+        self.sync.settle_evidence(acks, proofs)
+    }
+
     pub(crate) fn store_evidence(&self, evidence: Vec<crate::storage::PeerAck>) -> Vec<Result<()>> {
         self.sync.store_evidence(evidence)
     }

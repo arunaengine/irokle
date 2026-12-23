@@ -63,7 +63,17 @@ impl<S: Storage> SyncEngine<S> {
     /// Each ack is verified and validated individually so a bad ack does not
     /// block the others. Returns one result per input ack, in order.
     pub fn apply_acks(&self, acks: &[SyncAck]) -> Vec<Result<()>> {
-        let mut results = Vec::with_capacity(acks.len());
+        self.settle_evidence(acks, Vec::new()).0
+    }
+
+    /// [`Self::apply_acks`], with other `proofs` of what peers hold in the same commit. The
+    /// results of the acks come first, then those of the proofs.
+    pub(crate) fn settle_evidence(
+        &self,
+        acks: &[SyncAck],
+        proofs: Vec<PeerAck>,
+    ) -> (Vec<Result<()>>, Vec<Result<()>>) {
+        let mut results = Vec::with_capacity(acks.len() + proofs.len());
         let mut validated = Vec::new();
         let mut peer_acks = Vec::new();
         for (index, ack) in acks.iter().enumerate() {
@@ -77,8 +87,13 @@ impl<S: Storage> SyncEngine<S> {
                 Err(err) => results.push(Err(err)),
             }
         }
+        for proof in proofs {
+            validated.push(results.len());
+            peer_acks.push(proof);
+            results.push(Ok(()));
+        }
         if peer_acks.is_empty() {
-            return results;
+            return (results, Vec::new());
         }
         // One uncertifiable record is reported against its own ack; only a
         // backend failure covering the whole batch fails the rest.
@@ -97,7 +112,8 @@ impl<S: Storage> SyncEngine<S> {
                 }
             }
         }
-        results
+        let proven = results.split_off(acks.len());
+        (results, proven)
     }
 
     pub fn record_peer_synced(&self, peer_id: PeerId, topic_id: TopicId) -> Result<()> {
