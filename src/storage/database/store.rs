@@ -1876,6 +1876,10 @@ impl Storage for DatabaseStorage {
             && !self.db.strengths().cheap_syncs
     }
 
+    fn joins_topics(&self) -> bool {
+        self.namespace.is_none()
+    }
+
     fn reset_topic_and_admit(
         &self,
         topic_id: &TopicId,

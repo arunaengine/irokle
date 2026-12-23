@@ -69,7 +69,7 @@ impl<S: Storage> Irokle<S> {
     ) -> Ahead {
         let mut ahead = Ahead::default();
         // A receiver of the application admits every message itself.
-        if self.receiver.is_some() || !self.storage().shares_syncs() {
+        if self.receiver.is_some() || !self.storage().joins_topics() {
             return ahead;
         }
         let mut topics = BTreeMap::<TopicId, Vec<&Op>>::new();

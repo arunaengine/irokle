@@ -233,6 +233,86 @@ fn stream_costs_sync() {
     });
 }
 
+/// One commit takes all sound topics of a stream, also where commits wait for no sync. A topic
+/// with a fork is refused, and one whose genesis loses is replaced and journalled, each for itself.
+#[cfg(feature = "database")]
+#[test]
+fn mixed_stream_apart() {
+    let sound = ["sound", "whole", "third"].map(|name| chain(ALICE, &[BOB], name, 3));
+    let forked = chain(ALICE, &[BOB], "forked", 2);
+    let fork = follow(
+        &signer(ALICE),
+        Some(&forked[0]),
+        &[&forked[0]],
+        "another first event",
+    );
+    let (winning, losing) = (0..)
+        .map(|index| format!("replaced-{index}"))
+        .map(|name| {
+            (
+                chain(ALICE, &[BOB], &name, 2),
+                chain(BOB, &[ALICE], &name, 2),
+            )
+        })
+        .find(|(alice, bob)| alice[0].id < bob[0].id)
+        .unwrap();
+    let mut known = sound.iter().map(|ops| ops[0].clone()).collect::<Vec<_>>();
+    known.extend(forked.iter().chain(&losing).cloned());
+    let mut messages = vec![
+        open(topic_of(&forked)),
+        data(topic_of(&forked), &[fork.clone()]),
+    ];
+    messages.extend([open(topic_of(&winning)), data(topic_of(&winning), &winning)]);
+    for ops in &sound {
+        messages.extend([open(topic_of(ops)), data(topic_of(ops), &ops[1..])]);
+    }
+    let alice = iroh::EndpointId::from_bytes(signer(ALICE).peer_id().as_bytes()).unwrap();
+    for durability in [
+        commonstorage::Durability::Buffer,
+        commonstorage::Durability::SyncAll,
+    ] {
+        each_database(|place| {
+            let options = || {
+                let db = place.database();
+                crate::storage::DatabaseStorage::open_shared(
+                    db.clone(),
+                    "",
+                    durability,
+                    crate::storage::StoragePressure::default(),
+                )
+                .unwrap()
+            };
+            let storage = options();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let net = runtime.block_on(bob_over(storage.clone(), &known));
+            let before = storage.counters().transaction_attempts;
+            let replies = net.handle_messages(alice, messages.clone()).unwrap();
+            // The sound topics share one, and the replaced topic takes its own.
+            assert_eq!(storage.counters().transaction_attempts - before, 2);
+            for ops in &sound {
+                assert_eq!(accepted(&replies, topic_of(ops)), Some(ids(&ops[1..])));
+            }
+            assert!(failed(&replies, topic_of(&forked)));
+            assert_eq!(accepted(&replies, topic_of(&winning)), Some(ids(&winning)));
+            runtime.block_on(net.shutdown());
+            drop((net, storage));
+
+            let storage = options();
+            for ops in &sound {
+                assert_eq!(storage.list_op_ids(&topic_of(ops)).unwrap(), ids(ops));
+            }
+            let held = storage.list_op_ids(&topic_of(&forked)).unwrap();
+            assert_eq!(held, ids(&forked));
+            let held = storage.list_op_ids(&topic_of(&winning)).unwrap();
+            assert_eq!(held, ids(&winning));
+            let journal = storage.pending_evictions().unwrap();
+            let journalled = journal.iter().flat_map(|eviction| &eviction.evicted);
+            let journalled = journalled.map(|op| op.op_id).collect::<BTreeSet<_>>();
+            assert_eq!(journalled, ids(&losing[1..]));
+        });
+    }
+}
+
 /// Every signature of a stream is checked once, though its ops are handled twice.
 #[tokio::test]
 async fn signatures_checked_once() {

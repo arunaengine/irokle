@@ -191,6 +191,11 @@ pub trait Storage: Clone + Send + Sync + 'static {
     fn shares_syncs(&self) -> bool {
         false
     }
+    /// Whether [`Self::put_admitted_batches`] takes many topics, so that the data of a stream costs
+    /// one commit instead of one per topic.
+    fn joins_topics(&self) -> bool {
+        self.shares_syncs()
+    }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>>;
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>>;
     /// Compact position fields from one read context.
