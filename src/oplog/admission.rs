@@ -1174,7 +1174,7 @@ const STATE_BASE_BYTES: u64 = 512;
 
 /// Memory a projected state holds: members, controls, both policy peer sets and
 /// the event type id, each at its upper bound.
-pub(super) fn state_bytes(state: &TopicState) -> usize {
+pub(crate) fn state_bytes(state: &TopicState) -> usize {
     let peers = state.members.len()
         + state.replication_policy.selected_peers.len()
         + state

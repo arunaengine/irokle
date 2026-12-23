@@ -25,6 +25,8 @@ mod turns;
 
 pub use creation::BoundEvent;
 pub(crate) use genesis::is_structural_genesis;
+#[cfg(feature = "database")]
+pub(crate) use admission::state_bytes;
 pub(crate) use integrity::{Holes, Integrity};
 pub(crate) use topology::topological_ids;
 pub(crate) use topology::{subset_entries_in, subset_in, topological_subset_entries};
