@@ -31,6 +31,8 @@ pub use node::{
     Irokle, IrokleBuilder, NodeConfig, PublishOptions, RawTopic, ReceiveOutcome, Topic,
     WriteConcern,
 };
+#[cfg(feature = "database")]
+pub use node::{PublishedChange, ReceivedData, StagedChange};
 pub use op::{Op, OpBody, SignedOp};
 pub use oplog::{Admitted, BoundEvent, EvictedOp, TopicEviction};
 #[doc(hidden)]

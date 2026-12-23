@@ -12,12 +12,16 @@ mod builder;
 #[cfg(feature = "iroh")]
 mod network;
 mod peers;
+#[cfg(feature = "database")]
+mod staged;
 mod topic;
 
 pub(crate) use ahead::Ahead;
 #[cfg(test)]
 pub(crate) use peers::{PEER_FAILURE_LIMIT, select_sync_peers};
 use peers::{PeerHealthStore, select_sync_targets};
+#[cfg(feature = "database")]
+pub use staged::{PublishedChange, ReceivedData, StagedChange};
 pub use topic::{RawTopic, Topic};
 
 use crate::ActorClock;

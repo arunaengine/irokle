@@ -31,6 +31,21 @@ impl<S: Storage> SyncEngine<S> {
         Ok((view.state, heads, view.clock))
     }
 
+    /// An unsigned ack of `peer_id` for everything this store holds of `topic_id` now.
+    #[cfg(feature = "database")]
+    pub(crate) fn ack_received(&self, topic_id: TopicId, peer_id: PeerId) -> Result<SyncAck> {
+        let (state, heads, clock) = self.ack_frontier(&topic_id)?;
+        Ok(SyncAck {
+            topic_id,
+            peer_id,
+            genesis: Some(state.genesis),
+            accepted: BTreeSet::new(),
+            heads,
+            clock,
+            signature: None,
+        })
+    }
+
     /// Store what a valid ack certifies: the ancestry of the heads it names that
     /// this node holds, whatever clock the ack claims beyond them.
     pub fn apply_ack(&self, ack: &SyncAck) -> Result<()> {
