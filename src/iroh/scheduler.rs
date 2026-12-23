@@ -58,6 +58,8 @@ pub(super) struct ScheduledResync {
     pub(super) active: Option<AttemptId>,
     /// Requested revision of the newest force request still to be covered.
     pub(super) force: Option<u64>,
+    /// The earliest time that work asked for during the active attempt is due.
+    asked: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -125,7 +127,7 @@ impl ResyncScheduler {
 
     /// Records new work for a target. A claimed target keeps its attempt and
     /// only gains the new revision, so its completion cannot erase this request.
-    fn schedule_after(
+    pub(super) fn schedule_after(
         &self,
         peer_id: PeerId,
         topic_id: crate::TopicId,
@@ -138,10 +140,10 @@ impl ResyncScheduler {
         match targets.get_mut(&key) {
             Some(target) => {
                 target.requested = target.requested.saturating_add(1);
-                if target.active.is_none()
-                    && (target.failures == 0 || force)
-                    && next_due < target.next_due
-                {
+                if target.active.is_some() {
+                    let asked = target.asked.unwrap_or(next_due);
+                    target.asked = Some(asked.min(next_due));
+                } else if (target.failures == 0 || force) && next_due < target.next_due {
                     target.next_due = next_due;
                 }
                 if force {
@@ -157,6 +159,7 @@ impl ResyncScheduler {
                         requested: 1,
                         active: None,
                         force: force.then_some(1),
+                        asked: None,
                     },
                 );
             }
@@ -168,8 +171,18 @@ impl ResyncScheduler {
     /// Re-arms a target after peer evidence changed what it needs. A claimed
     /// target is left to its owner, and the failure backoff is preserved.
     pub(super) fn reconsider(&self, peer_id: PeerId, topic_id: crate::TopicId) {
+        self.reconsider_after(peer_id, topic_id, Duration::ZERO);
+    }
+
+    /// [`Self::reconsider`] for work that is due only `after` a while.
+    pub(super) fn reconsider_after(
+        &self,
+        peer_id: PeerId,
+        topic_id: crate::TopicId,
+        after: Duration,
+    ) {
         let key = ResyncTargetKey { peer_id, topic_id };
-        let now = tokio::time::Instant::now();
+        let now = tokio::time::Instant::now() + after;
         let mut targets = self.inner.lock().expect("resync scheduler lock poisoned");
         match targets.get_mut(&key) {
             Some(target) => {
@@ -189,6 +202,7 @@ impl ResyncScheduler {
                         requested: 1,
                         active: None,
                         force: None,
+                        asked: None,
                     },
                 );
             }
@@ -241,6 +255,7 @@ impl ResyncScheduler {
                     break;
                 };
                 target.active = Some(attempt);
+                target.asked = None;
                 if let Ok(mut live) = self.live.lock() {
                     live.insert((key, attempt));
                 }
@@ -289,7 +304,7 @@ impl ResyncScheduler {
         target.active = None;
         if target.requested != claim.covered || target.force != claim.force {
             target.failures = 0;
-            target.next_due = tokio::time::Instant::now();
+            target.next_due = target.asked.unwrap_or_else(tokio::time::Instant::now);
             drop(targets);
             self.notify.notify_one();
             return;
@@ -308,10 +323,10 @@ impl ResyncScheduler {
         }
         target.active = None;
         target.failures = 0;
-        target.next_due = if target.requested == claim.covered {
-            now + after
-        } else {
-            now
+        target.next_due = match target.asked {
+            Some(asked) => asked.min(now + after),
+            None if target.requested == claim.covered => now + after,
+            None => now,
         };
         // Only the force request this attempt covered is served; a newer one waits.
         if target.force == claim.force {

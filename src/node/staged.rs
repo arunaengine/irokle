@@ -194,7 +194,7 @@ impl PublishedChange {
             .iter()
             .filter(|data| !data.accepted.is_empty())
         {
-            node.recheck_topic(data.topic_id, "forwarded replication wake failed");
+            node.wake_forwards(data.source, data.topic_id);
             node.note_forwarded(data.source, data.topic_id);
         }
     }

@@ -125,7 +125,7 @@ impl<S: Storage> Irokle<S> {
             }
         };
         for topic_id in admitted.keys() {
-            self.recheck_topic(*topic_id, "forwarded replication wake failed");
+            self.wake_forwards(source, *topic_id);
         }
         for topic_id in admitted.keys() {
             self.note_forwarded(source, *topic_id);

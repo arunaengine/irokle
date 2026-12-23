@@ -353,6 +353,15 @@ impl<S: Storage> Irokle<S> {
         }
     }
 
+    /// Ask the transport to bring ops that `source` sent to the other peers of `topic_id`.
+    pub(super) fn wake_forwards(&self, source: PeerId, topic_id: TopicId) {
+        if let Some(net) = &self.net
+            && let Err(error) = net.schedule_forwards(source, topic_id)
+        {
+            tracing::warn!(%topic_id, %error, "forwarded replication wake failed");
+        }
+    }
+
     /// Resync `peer_id` and recheck `topic_id` after a receive whose data committed.
     pub(super) fn resync_committed(&self, peer_id: PeerId, topic_id: TopicId) {
         if let Some(net) = &self.net {

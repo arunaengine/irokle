@@ -742,6 +742,31 @@ impl<S: Storage> SharedNet<S> {
         }
         Ok(scheduled)
     }
+
+    /// Schedules the peers that may miss ops of `topic_id` that `source` just sent. A peer that
+    /// `source` syncs with itself, and `source`, get a moment to exchange them on their own, so
+    /// the same ops do not travel twice; whether anything is still owed is asked when it is due.
+    pub(crate) fn schedule_forwards(
+        &self,
+        source: PeerId,
+        topic_id: crate::TopicId,
+    ) -> io::Result<()> {
+        let state = self.node.storage().topic_state(&topic_id);
+        let Some(state) = state.map_err(invalid_data)? else {
+            return Ok(());
+        };
+        let direct = self.node.peer_targets(topic_id, source, &state);
+        for peer_id in self.node.sync_peers(topic_id, &state) {
+            if peer_id == source || direct.contains(&peer_id) {
+                let after = self.runtime.resync_initial_backoff;
+                self.resync_scheduler
+                    .schedule_after(peer_id, topic_id, after, false);
+            } else if self.target_needs_sync(peer_id, topic_id)? {
+                self.schedule_resync(peer_id, topic_id);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<S: Storage> IrohNet<S> {
@@ -1128,8 +1153,9 @@ impl<S: Storage> SharedNet<S> {
         }
     }
 
-    /// Reevaluates a target after peer evidence changed. Evidence may re-arm a
-    /// target, but never completes or deletes an attempt it does not own.
+    /// Reevaluates a target after peer evidence changed. Evidence may re-arm a target, but never
+    /// completes or deletes an attempt it does not own. What it shows missing may be on its way
+    /// already, so the target is due after a moment; who has new work schedules it at once.
     fn reconsider_target(&self, peer_id: PeerId, topic_id: crate::TopicId) {
         let needs_sync = match self.target_needs_sync(peer_id, topic_id) {
             Ok(needs_sync) => needs_sync,
@@ -1139,7 +1165,9 @@ impl<S: Storage> SharedNet<S> {
             }
         };
         if needs_sync {
-            self.resync_scheduler.reconsider(peer_id, topic_id);
+            let after = self.runtime.resync_initial_backoff;
+            self.resync_scheduler
+                .reconsider_after(peer_id, topic_id, after);
         }
     }
 
@@ -2973,7 +3001,9 @@ impl<S: Storage> SharedNet<S> {
                         Ok(ReceiveOutcome::Acked { ack, evictions }) => {
                             let ack = *ack;
                             self.forward_evictions(evictions);
-                            if let Err(error) = self.schedule_topic_recheck(data_topic_id) {
+                            if let Err(error) =
+                                self.schedule_forwards(remote_peer_id, data_topic_id)
+                            {
                                 tracing::warn!(%data_topic_id, %error, "failed to schedule received topic resync");
                             }
                             let replies = followups.entry(data_topic_id).or_default();
@@ -3605,7 +3635,7 @@ impl<S: Storage> SharedNet<S> {
                     }
                 };
                 self.forward_evictions(evictions);
-                if let Err(error) = self.schedule_topic_recheck(data_topic_id) {
+                if let Err(error) = self.schedule_forwards(source_peer, data_topic_id) {
                     tracing::warn!(%data_topic_id, %error, "failed to schedule received topic resync");
                 }
                 Ok(vec![SyncMessage::Ack(ack)])

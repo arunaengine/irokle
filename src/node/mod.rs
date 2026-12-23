@@ -17,6 +17,8 @@ mod staged;
 mod topic;
 
 pub(crate) use ahead::Ahead;
+#[cfg(feature = "iroh")]
+use peers::PeerHealth;
 #[cfg(test)]
 pub(crate) use peers::{PEER_FAILURE_LIMIT, select_sync_peers};
 use peers::{PeerHealthStore, select_sync_targets};
@@ -173,6 +175,17 @@ impl<S: Storage> Irokle<S> {
     pub(crate) fn sync_peers(&self, topic_id: TopicId, state: &TopicState) -> Vec<PeerId> {
         self.peer_health
             .with_view(|health| select_sync_targets(topic_id, self.peer_id(), state, health).peers)
+    }
+
+    /// The peers that `peer` itself syncs `topic_id` with, as far as the policy tells.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn peer_targets(
+        &self,
+        topic_id: TopicId,
+        peer: PeerId,
+        state: &TopicState,
+    ) -> Vec<PeerId> {
+        select_sync_targets(topic_id, peer, state, PeerHealth::empty()).peers
     }
 
     /// Runtime reachability observations, updated from real attempt outcomes by
@@ -576,7 +589,7 @@ impl<S: Storage> Irokle<S> {
             Some(&forward),
         );
         for topic_id in forwarded.borrow().iter() {
-            self.recheck_topic(*topic_id, "forwarded replication wake failed");
+            self.wake_forwards(source_peer_id, *topic_id);
         }
         for topic_id in forwarded.borrow().iter() {
             self.note_forwarded(source_peer_id, *topic_id);
@@ -1190,6 +1203,8 @@ impl<S: Storage> Irokle<S> {
     }
 
     fn recheck_topic(&self, _topic_id: TopicId, _message: &'static str) {}
+
+    fn wake_forwards(&self, _source: PeerId, _topic_id: TopicId) {}
 
     fn resync_committed(&self, _peer_id: PeerId, _topic_id: TopicId) {}
 
