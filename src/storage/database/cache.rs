@@ -189,8 +189,7 @@ pub(in crate::storage) struct TopicCache {
 }
 
 impl TopicCache {
-    /// A cache of its own, which no commit marks.
-    pub(in crate::storage) fn new(name: &str) -> Self {
+    fn new(name: &str) -> Self {
         Self {
             name: name.into(),
             state: Mutex::new(State {

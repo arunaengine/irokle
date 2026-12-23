@@ -18,7 +18,7 @@ use crate::storage::MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS;
 use crate::storage::database::cache::TopicCache;
 use crate::storage::database::group::CommitGroup;
 use crate::storage::database::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
-use crate::storage::database::staged::Reading;
+use crate::storage::database::staged::{Borrow, Reading};
 use crate::storage::database::statuses::StatusBook;
 use crate::storage::pressure::{Pressure, Reservation, Transaction};
 use crate::storage::{
@@ -53,7 +53,7 @@ pub struct DatabaseStorage {
     /// Peer statuses that wait to be stored, shared like `cache`; `None` for a namespace view.
     pub(super) statuses: Option<std::sync::Arc<StatusBook>>,
     /// The transaction this store reads through, for a view that decides what is staged there.
-    pub(super) within: Option<std::sync::Arc<commonstorage::WriteTransaction>>,
+    pub(super) within: Option<std::sync::Arc<Borrow>>,
     /// Admissions that wait for the disk at the same time, shared with every clone.
     group: std::sync::Arc<CommitGroup<Vec<AdmittedBatch>>>,
     /// Pauses, failures and commit races a test injects; empty outside tests.
@@ -378,15 +378,10 @@ impl DatabaseStorage {
         }
     }
 
-    /// This store with the rows held in `cache` instead of the shared ones, reading in `within`
-    /// if that is given. It holds no peer statuses.
-    pub(super) fn reading(
-        &self,
-        cache: Option<std::sync::Arc<TopicCache>>,
-        within: Option<std::sync::Arc<commonstorage::WriteTransaction>>,
-    ) -> Self {
+    /// This store without anything held in memory, reading in `within` if that is given.
+    pub(super) fn reading(&self, within: Option<std::sync::Arc<Borrow>>) -> Self {
         Self {
-            cache,
+            cache: None,
             within,
             statuses: None,
             ..self.clone()
@@ -428,9 +423,14 @@ impl DatabaseStorage {
     /// only once its state is installed, so copies of an unfinished activation
     /// stay hidden.
     fn shown(&self, (stamp, tx): (u64, &impl Readable), topic_id: &TopicId) -> Result<bool> {
-        Ok(self.namespace.is_some()
-            || self.rows_at((stamp, tx), topic_id)?.is_some()
-            || Readable::contains_key(tx, &self.records, Self::key_id(b"ts", topic_id))?)
+        let stored = || {
+            let key = Self::key_id(b"ts", topic_id);
+            Ok(Readable::contains_key(tx, &self.records, key)?)
+        };
+        if let Some(lent) = &self.within {
+            return lent.shows(topic_id, stored);
+        }
+        Ok(self.namespace.is_some() || self.rows_at((stamp, tx), topic_id)?.is_some() || stored()?)
     }
 
     /// The held position and observed clock of a current head.
@@ -1183,7 +1183,13 @@ impl DatabaseStorage {
         } = batch;
         let topic_id = *topic_id;
         {
-            let rows = self.tx_rows(tx, &topic_id)?;
+            // In a transaction of the caller the held rows decide nothing. They only become what
+            // memory holds after the commit, if they are of the state that was read.
+            let held = self.tx_rows(tx, &topic_id)?;
+            let (rows, base) = match tx.is_lent() {
+                true => (None, held),
+                false => (held, None),
+            };
             let read_state = match &rows {
                 Some(_) => None,
                 None => {
@@ -1432,7 +1438,8 @@ impl DatabaseStorage {
                     tx.remove(&self.records, Self::ack_key(&topic_id, peer))?;
                 }
             }
-            if let Some(rows) = rows {
+            let base = base.filter(|base| Some(&base.state) == expected_topic_state.as_ref());
+            if let Some(rows) = rows.or(base) {
                 let mut rows = std::sync::Arc::unwrap_or_clone(rows);
                 if let Some((actor_id, (seq, _))) = tips.first_key_value() {
                     tx.note_append(topic_id, (rows.epoch, *actor_id, *seq));

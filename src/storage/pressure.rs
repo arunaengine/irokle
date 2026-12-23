@@ -345,8 +345,6 @@ pub(crate) struct Transaction<'a> {
     domain: Option<StorageDomain>,
     /// Holds rows of the main store that this transaction may change.
     cache: Option<Arc<TopicCache>>,
-    /// Rows that were read through this very transaction, for one the caller commits.
-    read: Option<Arc<TopicCache>>,
     touched: Touched,
     kept: Kept,
     statuses: Option<Arc<StatusBook>>,
@@ -365,17 +363,13 @@ impl<'a> Transaction<'a> {
         Self::with_handle(Handle::Own(inner), reservation, cache)
     }
 
-    /// Writes into `inner`, which its owner commits. Rows it decides on come from `read`, which
-    /// holds only what was read through `inner`.
+    /// Writes into `inner`, which its owner commits.
     pub(super) fn lent(
         inner: &'a mut WriteTransaction,
         reservation: Reservation,
         cache: Option<Arc<TopicCache>>,
-        read: Arc<TopicCache>,
     ) -> Self {
-        let mut tx = Self::with_handle(Handle::Lent(inner), reservation, cache);
-        tx.read = Some(read);
-        tx
+        Self::with_handle(Handle::Lent(inner), reservation, cache)
     }
 
     fn with_handle(
@@ -385,7 +379,6 @@ impl<'a> Transaction<'a> {
     ) -> Self {
         Self {
             inner,
-            read: None,
             reservation,
             domain: None,
             cache,
@@ -421,9 +414,9 @@ impl<'a> Transaction<'a> {
         self.carried = Some(statuses);
     }
 
-    /// The rows this transaction may decide on besides those it reads itself.
-    pub(super) fn known_rows(&self) -> Option<&Arc<TopicCache>> {
-        self.read.as_ref().or(self.cache.as_ref())
+    /// Whether somebody else commits it. Then it reads every row it decides on itself.
+    pub(super) fn is_lent(&self) -> bool {
+        matches!(self.inner, Handle::Lent(_))
     }
 
     /// The cache, if `records` is the keyspace it holds rows of.

@@ -56,7 +56,7 @@ impl Oplog<DatabaseStorage> {
             chains.entry(event.topic_id).or_default().push(index);
         }
         let mut signed = vec![None; events.len()];
-        let (batches, read) = self.storage.decide_in(tx, |view| {
+        let batches = self.storage.decide_in(tx, |view| {
             let log = self.sharing_membership(view.clone());
             let chains = chains.iter().map(|(topic_id, chain)| {
                 log.chain_events(
@@ -69,7 +69,7 @@ impl Oplog<DatabaseStorage> {
             });
             chains.collect::<Result<Vec<_>>>()
         })?;
-        let ((), rows) = self.storage.stage_in(tx, read, |storage, tx| {
+        let ((), rows) = self.storage.stage_in(tx, |storage, tx| {
             (batches.iter()).try_for_each(|batch| storage.tx_admit_batch(tx, batch))
         })?;
         Ok(StagedOps {
@@ -107,7 +107,7 @@ impl Oplog<DatabaseStorage> {
             checked.insert(op.id);
         }
         let listed = self.integrity.listed(&ops)?;
-        let ((built, reset, rejected), read) = self.storage.decide_in(tx, |view| {
+        let (built, reset, rejected) = self.storage.decide_in(tx, |view| {
             if view.topic_state(&topic_id)?.is_none() {
                 return Err(Error::TopicNotFound);
             }
@@ -136,7 +136,7 @@ impl Oplog<DatabaseStorage> {
                 (op, meta)
             })
             .collect::<Vec<_>>();
-        let ((), rows) = self.storage.stage_in(tx, read, |storage, tx| {
+        let ((), rows) = self.storage.stage_in(tx, |storage, tx| {
             if let Some(losing) = &rejected {
                 // A losing genesis is never admitted here, so its waiters can never be ready.
                 storage.tx_drop_waiters(tx, losing)?;

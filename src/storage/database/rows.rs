@@ -17,7 +17,7 @@ impl DatabaseStorage {
     /// The same store reading every row from the database, to compare with what is held.
     #[cfg(test)]
     pub(crate) fn unheld(&self) -> Self {
-        self.reading(None, None)
+        self.reading(None)
     }
 
     /// Whether the rows of `topic_id` are held now.
@@ -72,8 +72,8 @@ impl DatabaseStorage {
         }
     }
 
-    /// The rows of `topic_id` that `tx` sees. It reads the heads in `tx`, which every commit that
-    /// changes these rows writes, so a commit after its snapshot makes its own a conflict.
+    /// The rows of `topic_id` that `tx` sees, if they are held. It reads the heads in `tx`, which
+    /// every commit that changes these rows writes, so one after its snapshot is a conflict.
     pub(super) fn tx_rows(
         &self,
         tx: &Transaction,
@@ -83,7 +83,7 @@ impl DatabaseStorage {
         if own.is_some() || written {
             return Ok(own);
         }
-        let Some(cache) = tx.known_rows() else {
+        let Some(cache) = &self.cache else {
             return Ok(None);
         };
         let Found::Rows(rows) = cache.rows(topic_id, cache.mark()) else {
