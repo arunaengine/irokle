@@ -985,13 +985,18 @@ impl DatabaseStorage {
     /// One key per kind: an ordinary target coalesces into the clock record
     /// and explicit repair wants into the repair record.
     fn obligation_key(obligation: &SyncObligation) -> Vec<u8> {
-        let kind = match obligation.target {
-            ObligationTarget::Clock(_) => b'c',
-            ObligationTarget::Repair(_) => b'r',
-        };
-        let mut key = Self::obligation_prefix(&obligation.topic_id, &obligation.peer_id);
-        key.push(kind);
-        key
+        let [clock, repair] = Self::obligation_keys(&obligation.topic_id, &obligation.peer_id);
+        match obligation.target {
+            ObligationTarget::Clock(_) => clock,
+            ObligationTarget::Repair(_) => repair,
+        }
+    }
+
+    /// Every key an obligation of the peer can have, the clock record first. Reading both is
+    /// cheaper than a scan, which passes all older versions of rows that change this often.
+    fn obligation_keys(topic_id: &TopicId, peer_id: &PeerId) -> [Vec<u8>; 2] {
+        let prefix = Self::obligation_prefix(topic_id, peer_id);
+        [b"c", b"r"].map(|kind| [prefix.as_slice(), kind].concat())
     }
 
     /// Delete every key under `prefix` and report how many there were.
@@ -1613,7 +1618,12 @@ impl DatabaseStorage {
         topic_id: &TopicId,
         peer_id: &PeerId,
     ) -> Result<bool> {
-        Ok(Readable::prefix(tx, records, Self::obligation_prefix(topic_id, peer_id)).has_row()?)
+        for key in Self::obligation_keys(topic_id, peer_id) {
+            if Readable::contains_key(tx, records, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn read_resolvable(
@@ -2316,24 +2326,14 @@ impl Storage for DatabaseStorage {
     fn sync_obligation_count(&self, peer_id: &PeerId, topic_id: &TopicId) -> Result<usize> {
         let read_tx = self.snapshot()?;
         let mut count = 0;
-        for target in [
-            ObligationTarget::Clock(ActorClock::new()),
-            ObligationTarget::Repair(BTreeSet::new()),
-        ] {
-            let key = Self::obligation_key(&SyncObligation {
-                peer_id: *peer_id,
-                topic_id: *topic_id,
-                target,
-            });
+        for key in Self::obligation_keys(topic_id, peer_id) {
             count += usize::from(Readable::contains_key(&read_tx, &self.records, key)?);
         }
         Ok(count)
     }
 
     fn has_sync_obligations(&self, peer_id: &PeerId, topic_id: &TopicId) -> Result<bool> {
-        let prefix = Self::obligation_prefix(topic_id, peer_id);
-        let read_tx = self.snapshot()?;
-        Ok(Readable::prefix(&read_tx, &self.records, prefix).has_row()?)
+        Self::owes_work(&self.snapshot()?, &self.records, topic_id, peer_id)
     }
 
     fn next_attempt_epoch(&self) -> Result<u64> {
@@ -3205,17 +3205,11 @@ fn open_folder(folder: &Path) -> Result<Database> {
 }
 
 fn clear_satisfied_tx(tx: &mut Transaction, records: &Keyspace, ack: &PeerAck) -> Result<usize> {
-    let prefix = DatabaseStorage::obligation_prefix(&ack.topic_id, &ack.peer_id);
-    let mut stored = Vec::new();
-    for item in Readable::prefix(tx, records, prefix) {
-        let (key, value) = item.into_inner()?;
-        stored.push((
-            key.to_vec(),
-            postcard::from_bytes::<SyncObligation>(value.as_ref())?,
-        ));
-    }
     let mut cleared = 0;
-    for (key, obligation) in stored {
+    for key in DatabaseStorage::obligation_keys(&ack.topic_id, &ack.peer_id) {
+        let Some(obligation) = DatabaseStorage::tx_get::<SyncObligation>(tx, records, &key)? else {
+            continue;
+        };
         let rest = settled_obligation(&obligation, ack, |id| {
             Ok(DatabaseStorage::tx_get::<MetaPrefix>(
                 tx,
