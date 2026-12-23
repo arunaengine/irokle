@@ -241,10 +241,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             };
             let op = match signed[*index].take().filter(|op| op.signed.body == body) {
                 Some(op) => op,
-                None => {
-                    let op = Op::sign(body, signer)?;
-                    op
-                }
+                None => Op::sign(body, signer)?,
             };
             tip = Some((actor_seq, op.id));
             deps = [op.id].into();
@@ -442,10 +439,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         };
         let event_op = match previous_event.filter(|op| op.signed.body == event_body) {
             Some(op) => op,
-            None => {
-                let op = Op::sign(event_body, signer)?;
-                op
-            }
+            None => Op::sign(event_body, signer)?,
         };
         let admitted = self.admit_genesis_pair(
             (genesis_op.clone(), genesis_meta),
@@ -567,8 +561,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         if let Some(op) = previous.filter(|op| op.signed.body == body) {
             return Ok(op);
         }
-        let op = Op::sign(body, signer)?;
-        Ok(op)
+        Op::sign(body, signer)
     }
 
     /// [`Self::validate_next`] against the state and tip the store holds now.
