@@ -239,6 +239,8 @@ pub(crate) enum GatePoint {
     Topic(TopicId),
     Heads(TopicId),
     Meta(OpId),
+    /// A read of an actor's tip in the topic, which admission makes once per op or more.
+    Tip(TopicId),
     PeerAck(PeerId),
     Topics,
     /// An admission write of the topic, before it reaches the store.
@@ -734,6 +736,7 @@ impl<S: Storage> Storage for StaleReadStorage<S> {
         topic_id: &TopicId,
         actor_id: &ActorId,
     ) -> Result<Option<(u64, OpId)>, Error> {
+        self.gate_read(GatePoint::Tip(*topic_id));
         self.inner.actor_tip(topic_id, actor_id)
     }
     fn actor_index(

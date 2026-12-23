@@ -414,7 +414,7 @@ async fn expiry_spares_settled() {
 
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(stalled), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(second), Arc::clone(&gate));
     // The deadline is taken from this config; the streams keep the long timeout.
     let deadline = IrohRuntimeConfig {
         connect_timeout: Duration::ZERO,

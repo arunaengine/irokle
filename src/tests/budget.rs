@@ -68,7 +68,7 @@ async fn cancelled_frame_charged() {
         .unwrap();
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(op.id), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(topic_id), Arc::clone(&gate));
     let messages = vec![
         SyncMessage::Open(alice.sync_open(topic_id)),
         SyncMessage::Data(SyncData {
@@ -430,7 +430,7 @@ async fn full_budgets_shutdown() {
         .unwrap();
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(op.id), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(topic_id), Arc::clone(&gate));
     let bob_addr = ready_addr(bob_net.endpoint()).await;
     let messages = vec![
         SyncMessage::Open(alice.sync_open(topic_id)),

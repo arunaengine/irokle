@@ -594,13 +594,13 @@ fn concurrent_commit_retries() {
     let receiver = oplog::Oplog::with_storage(storage.clone());
     receiver.receive_ops(ops[..2].to_vec()).unwrap();
 
-    // The batch pauses at its first read of the fourth op, after the third entered
-    // its overlay, while another receive commits the third and fourth.
+    // The batch pauses where it asks whether the fourth op is new, after two tip reads for the
+    // third, while another receive commits the third and fourth.
     let writer = oplog::Oplog::with_storage(storage.clone());
     let (batch, committed) = (ops[2..].to_vec(), ops[2..4].to_vec());
     let accepted = interleave(
         &storage,
-        (GatePoint::Meta(ops[3].id), 0),
+        (GatePoint::Tip(topic.id()), 2),
         Isolation::Commits,
         move || receiver.receive_ops(batch),
         move || {

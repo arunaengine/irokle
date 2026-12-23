@@ -1380,7 +1380,8 @@ fn plan_batch_locked(
         new_entries.push((op, meta));
     }
 
-    ensure_deps_resolvable(&new_entries, |dep| Ok(dep_resolvable_locked(inner, dep)))?;
+    let metas = new_entries.iter().map(|(_, meta)| meta);
+    ensure_deps_resolvable(metas, |dep| Ok(dep_resolvable_locked(inner, dep)))?;
     let previous = inner
         .actor_clock
         .get(&topic_id)

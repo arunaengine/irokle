@@ -503,7 +503,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
             let stored = if reset {
                 StoredOp::Absent
             } else {
-                self.stored_op_state(&op)?
+                self.stored_op_state(&op, expected_state.is_some())?
             };
             if matches!(stored, StoredOp::Complete) {
                 // Records of a topic without state exist only while an
@@ -744,7 +744,16 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         Ok(meta)
     }
 
-    fn stored_op_state(&self, op: &Op) -> Result<StoredOp> {
+    /// Every admitted op is at or below the tip of its actor, so one above it is new. In a topic
+    /// without state (`known` is false) an unfinished activation may have left records above it.
+    fn stored_op_state(&self, op: &Op, known: bool) -> Result<StoredOp> {
+        let body = &op.signed.body;
+        if known
+            && (self.storage.actor_tip(&body.topic_id, &body.actor_id)?)
+                .is_none_or(|(seq, _)| seq < body.actor_seq)
+        {
+            return Ok(StoredOp::Absent);
+        }
         let has_op = self.storage.get_op(&op.id)?.is_some();
         let has_meta = self.storage.get_position(&op.id)?.is_some();
         if has_op && has_meta {
@@ -753,7 +762,6 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         if has_op || has_meta {
             return Ok(StoredOp::Repair);
         }
-        let body = &op.signed.body;
         if self
             .storage
             .actor_index(&body.topic_id, &body.actor_id, body.actor_seq)?

@@ -229,6 +229,24 @@ struct LegacyObligation {
     target_clock: ActorClock,
 }
 
+/// Refuses an op that does not follow `tip`, the last op of its actor.
+fn check_append(meta: &OpMeta, tip: Option<(u64, OpId)>) -> Result<()> {
+    let expected = match tip {
+        Some((seq, _)) => seq.checked_add(1).ok_or(Error::InvalidOpId)?,
+        None => 1,
+    };
+    if meta.actor_seq != expected {
+        return Err(Error::ActorSeqGap {
+            expected,
+            actual: meta.actor_seq,
+        });
+    }
+    if meta.actor_prev != tip.map(|(_, id)| id) {
+        return Err(Error::ActorPrevMismatch);
+    }
+    Ok(())
+}
+
 /// Options of a new op record keyspace: compressed on every level, since the uncompressed top
 /// levels hold the newest ops. A stored keyspace keeps the options it was created with.
 pub(super) fn records_options() -> KeyspaceOptions {
@@ -1080,19 +1098,27 @@ impl DatabaseStorage {
         } = batch;
         let topic_id = *topic_id;
         {
-            let current_heads: BTreeSet<OpId> =
-                Self::tx_get(tx, &self.records, Self::key_id(b"h", &topic_id))?.unwrap_or_default();
-            if current_heads != *expected_heads {
-                return Err(Error::AdmissionConflict);
-            }
-            let current_topic_state: Option<TopicState> =
-                Self::tx_get::<TopicState>(tx, &self.records, Self::key_id(b"ts", &topic_id))?.map(
-                    |mut state| {
-                        state.heads = current_heads.clone();
-                        state
-                    },
-                );
-            if current_topic_state.as_ref() != expected_topic_state.as_ref() {
+            let rows = self.tx_rows(tx, &topic_id)?;
+            let read_state = match &rows {
+                Some(_) => None,
+                None => {
+                    let heads: BTreeSet<OpId> =
+                        Self::tx_get(tx, &self.records, Self::key_id(b"h", &topic_id))?
+                            .unwrap_or_default();
+                    if heads != *expected_heads {
+                        return Err(Error::AdmissionConflict);
+                    }
+                    Self::tx_get(tx, &self.records, Self::key_id(b"ts", &topic_id))?
+                        .map(|state: TopicState| TopicState { heads, ..state })
+                }
+            };
+            let current_state = rows
+                .as_ref()
+                .map(|rows| &rows.state)
+                .or(read_state.as_ref());
+            if current_state != expected_topic_state.as_ref()
+                || current_state.is_some_and(|state| state.heads != *expected_heads)
+            {
                 return Err(Error::AdmissionConflict);
             }
             // A fresh topic whose activation began holds copies of that history.
@@ -1102,12 +1128,34 @@ impl DatabaseStorage {
                 return Err(Error::AdmissionConflict);
             }
 
+            let stored_tip = |tx: &Transaction, actor_id: &ActorId| match &rows {
+                Some(rows) => Ok(rows.tips.get(actor_id).copied()),
+                None => Self::tx_get::<(u64, OpId)>(
+                    tx,
+                    &self.records,
+                    [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat(),
+                ),
+            };
+            let pool_empty = self.tx_pool_empty(tx)?;
             let mut actor_tips = BTreeMap::new();
             let mut new_entries = Vec::new();
             let mut accounted_entries = BTreeSet::new();
             for (op, meta) in entries {
                 if meta.topic_id != topic_id {
                     return Err(Error::TopicMismatch);
+                }
+                let tip = match actor_tips.get(&meta.actor_id) {
+                    Some(tip) => Some(*tip),
+                    None => stored_tip(tx, &meta.actor_id)?,
+                };
+                // Every admitted op is at or below the tip of its actor. In a topic without
+                // state an unfinished activation may have left records above it.
+                let above = tip.is_none_or(|(seq, _)| seq < meta.actor_seq);
+                if expected_topic_state.is_some() && above {
+                    check_append(meta, tip)?;
+                    actor_tips.insert(meta.actor_id, (meta.actor_seq, op.id));
+                    new_entries.push((op, meta));
+                    continue;
                 }
                 let has_op =
                     match Self::tx_get::<Op>(tx, &self.records, Self::key_id(b"o", &op.id))? {
@@ -1150,58 +1198,23 @@ impl DatabaseStorage {
                 // below cannot apply.
                 if has_op || has_meta || indexed == Some(op.id) || has_children {
                     accounted_entries.insert(op.id);
-                    new_entries.push((op.clone(), meta.clone()));
+                    new_entries.push((op, meta));
                     continue;
                 }
-                let tip =
-                    actor_tips
-                        .get(&(meta.topic_id, meta.actor_id))
-                        .copied()
-                        .or(Self::tx_get::<(u64, OpId)>(
-                            tx,
-                            &self.records,
-                            [
-                                b"at".as_slice(),
-                                meta.topic_id.as_ref(),
-                                meta.actor_id.as_ref(),
-                            ]
-                            .concat(),
-                        )?);
-                match tip {
-                    Some((seq, id)) => {
-                        let expected = seq.checked_add(1).ok_or(Error::InvalidOpId)?;
-                        if meta.actor_seq != expected {
-                            return Err(Error::ActorSeqGap {
-                                expected,
-                                actual: meta.actor_seq,
-                            });
-                        }
-                        if meta.actor_prev != Some(id) {
-                            return Err(Error::ActorPrevMismatch);
-                        }
-                    }
-                    None => {
-                        if meta.actor_seq != 1 {
-                            return Err(Error::ActorSeqGap {
-                                expected: 1,
-                                actual: meta.actor_seq,
-                            });
-                        }
-                        if meta.actor_prev.is_some() {
-                            return Err(Error::ActorPrevMismatch);
-                        }
-                    }
-                }
-                actor_tips.insert((meta.topic_id, meta.actor_id), (meta.actor_seq, op.id));
-                new_entries.push((op.clone(), meta.clone()));
+                check_append(meta, tip)?;
+                actor_tips.insert(meta.actor_id, (meta.actor_seq, op.id));
+                new_entries.push((op, meta));
             }
 
             validate_heads(batch, |meta| Ok(accounted_entries.contains(&meta.id)))?;
-            ensure_deps_resolvable(&new_entries, |dep| {
-                Ok(
-                    Self::tx_get::<Op>(tx, &self.records, Self::key_id(b"o", dep))?.is_some()
-                        && Readable::contains_key(tx, &self.records, Self::key_id(b"m", dep))?,
-                )
+            let metas = new_entries.iter().map(|(_, meta)| *meta);
+            ensure_deps_resolvable(metas, |dep| {
+                let held = rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.seen.contains_key(dep));
+                Ok(held
+                    || Readable::contains_key(tx, &self.records, Self::key_id(b"o", dep))?
+                        && Readable::contains_key(tx, &self.records, Self::key_id(b"m", dep))?)
             })?;
             if let Some(fence) = &self.namespace {
                 let mut charge = 0;
@@ -1219,15 +1232,19 @@ impl DatabaseStorage {
                 Self::tx_put(tx, &self.records, ADMITTED_BYTES, &(admitted + charge))?;
             }
 
-            let mut clock: ActorClock =
-                Self::tx_get(tx, &self.records, Self::key_id(b"ac", &topic_id))?
-                    .unwrap_or_default();
-            let mut max_generation: u64 =
-                Self::tx_get(tx, &self.records, Self::key_id(b"mg", &topic_id))?
-                    .unwrap_or_default();
-            for (op, meta) in new_entries {
-                Self::tx_put(tx, &self.records, Self::key_id(b"o", &op.id), &op)?;
-                self.tx_put_meta(tx, &self.records, &meta)?;
+            let (mut clock, mut max_generation): (ActorClock, u64) = match &rows {
+                Some(rows) => (rows.clock.clone(), rows.generation),
+                None => (
+                    Self::tx_get(tx, &self.records, Self::key_id(b"ac", &topic_id))?
+                        .unwrap_or_default(),
+                    Self::tx_get(tx, &self.records, Self::key_id(b"mg", &topic_id))?
+                        .unwrap_or_default(),
+                ),
+            };
+            let mut tips = BTreeMap::new();
+            for (op, meta) in &new_entries {
+                Self::tx_put(tx, &self.records, Self::key_id(b"o", &op.id), op)?;
+                self.tx_put_meta(tx, &self.records, meta)?;
                 Self::tx_put(
                     tx,
                     &self.records,
@@ -1255,37 +1272,35 @@ impl DatabaseStorage {
                     &op.id,
                 )?;
                 // A refilled op sits behind the tip, so the tip only advances.
-                let tip_key = [
-                    b"at".as_slice(),
-                    meta.topic_id.as_ref(),
-                    meta.actor_id.as_ref(),
-                ]
-                .concat();
-                let stored_tip: Option<(u64, OpId)> =
-                    Self::tx_get(tx, &self.records, tip_key.as_slice())?;
-                if stored_tip.is_none_or(|(seq, _)| seq < meta.actor_seq) {
-                    Self::tx_put(
-                        tx,
-                        &self.records,
-                        tip_key.as_slice(),
-                        &(meta.actor_seq, op.id),
-                    )?;
+                let tip = match tips.get(&meta.actor_id) {
+                    Some(tip) => Some(*tip),
+                    None => stored_tip(tx, &meta.actor_id)?,
+                };
+                if tip.is_none_or(|(seq, _)| seq < meta.actor_seq) {
+                    tips.insert(meta.actor_id, (meta.actor_seq, op.id));
                 }
                 // Admission drops the buffered copy through the same funnel as
                 // every other removal, so the pending counts and byte budgets
                 // are released in exactly one place.
-                Self::tx_remove_pending(tx, &self.records, &op.id)?;
-                Self::tx_settle_waiters(tx, &self.records, &op.id)?;
+                if !pool_empty {
+                    Self::tx_remove_pending(tx, &self.records, &op.id)?;
+                    Self::tx_settle_waiters(tx, &self.records, &op.id)?;
+                }
                 clock.observe(meta.actor_id, meta.actor_seq);
                 max_generation = max_generation.max(meta.generation);
             }
+            for (actor_id, tip) in &tips {
+                let tip_key = [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat();
+                Self::tx_put(tx, &self.records, tip_key, tip)?;
+            }
+            let fingerprint = topic_fingerprint_for(heads, &clock)?;
             Self::tx_put(tx, &self.records, Self::key_id(b"ac", &topic_id), &clock)?;
             Self::tx_put(tx, &self.records, Self::key_id(b"h", &topic_id), heads)?;
             Self::tx_put(
                 tx,
                 &self.records,
                 Self::key_id(b"fp", &topic_id),
-                &topic_fingerprint_for(heads, &clock)?,
+                &fingerprint,
             )?;
             Self::tx_put(
                 tx,
@@ -1331,6 +1346,25 @@ impl DatabaseStorage {
                     )?;
                     tx.remove(&self.records, Self::ack_key(&topic_id, peer))?;
                 }
+            }
+            if let Some(rows) = rows {
+                let mut rows = std::sync::Arc::unwrap_or_clone(rows);
+                if let Some((actor_id, (seq, _))) = tips.first_key_value() {
+                    tx.note_append(topic_id, (rows.epoch, *actor_id, *seq));
+                }
+                if let Some(state) = topic_state {
+                    rows.state = state.clone();
+                }
+                rows.state.heads = heads.clone();
+                (rows.clock, rows.generation) = (clock, max_generation);
+                rows.fingerprint = fingerprint;
+                rows.tips.extend(tips);
+                for (op, meta) in entries {
+                    let head = (OpHeader::from(meta), meta.observed_clock.clone());
+                    rows.seen.insert(op.id, head);
+                }
+                rows.seen.retain(|id, _| heads.contains(id));
+                tx.keep_rows(topic_id, rows);
             }
             Ok(())
         }
