@@ -254,6 +254,39 @@ fn publish_order_free() {
     });
 }
 
+/// After a refused commit the store holds the rows of the topic again. A change that was only
+/// dropped may still be committed, so its topic is read from the database until the next append.
+#[test]
+fn refused_change_frees() {
+    each_database(|place| {
+        let db = place.database();
+        let (node, rows) = shared_node(&db, 1);
+        let topic = note_topic(&node, &[]);
+        for told in [true, false] {
+            let mut change = node.begin_change([topic.0]).unwrap();
+            let mut tx = db.transaction().unwrap();
+            assert!(tx.get(&rows, b"own").unwrap().is_none() || !told);
+            let events = [note_event(&node, topic, "refused")];
+            change.create_events(&mut tx, &events).unwrap();
+            rows.insert(b"own".as_slice(), b"changed".as_slice())
+                .unwrap();
+            let refused = tx.commit().unwrap_err();
+            assert!(refused.is_conflict());
+            match told {
+                true => change.refuse(&refused),
+                false => drop(change),
+            }
+            assert_held(node.storage(), topic.0);
+            assert_eq!(node.storage().holds_topic(&topic.0), told);
+        }
+        node.create_events(&[note_event(&node, topic, "next")])
+            .unwrap();
+        assert_held(node.storage(), topic.0);
+        assert!(node.storage().holds_topic(&topic.0));
+        assert_eq!(history(&node, topic.0).len(), 2);
+    });
+}
+
 /// A genesis that wins resets the topic within the change, with the discarded payloads in the
 /// journal of the same commit.
 #[test]

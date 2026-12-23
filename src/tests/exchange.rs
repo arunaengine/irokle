@@ -256,3 +256,71 @@ fn fingerprints_share_commit() {
         assert!(matches!(stranger, Err(Error::NotTopicMember)));
     });
 }
+
+/// Events of a change that the caller committed reach a peer once the change was followed up.
+#[cfg(feature = "database")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_change_syncs() {
+    let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+    let bind = || {
+        iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
+            .address_lookup(lookup.clone())
+            .alpns(vec![crate::net::IROKLE_SYNC_ALPN.to_vec()])
+            .bind()
+    };
+    let endpoints = [bind().await.unwrap(), bind().await.unwrap()];
+    for endpoint in &endpoints {
+        lookup.add_endpoint_info(ready_addr(endpoint).await);
+    }
+    let db = commonstorage::Database::memory();
+    let [first, second] = endpoints;
+    let bob = Irokle::builder().without_peer_whitelist().with_net(second);
+    let bob = bob.build().unwrap();
+    let alice = Irokle::builder().with_database(db.clone()).unwrap();
+    let alice = alice
+        .without_peer_whitelist()
+        .with_net(first)
+        .build()
+        .unwrap();
+    let config = TopicConfig {
+        initial_peers: [bob.peer_id()].into(),
+        ..TopicConfig::default()
+    };
+    let topic = alice.create_topic::<Note>(config).unwrap().id();
+    let reaches = async |id: OpId| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while bob.storage().get_op(&id).unwrap().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the op never reached the peer"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let genesis = genesis_of(alice.storage(), &topic).unwrap();
+    reaches(genesis).await;
+    let mut change = alice.begin_change([topic]).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let event = crate::BoundEvent {
+        topic_id: topic,
+        actor_id: actor_id_for(topic, alice.peer_id()),
+        event: EventEnvelope::encode_event(&Note {
+            text: "staged".into(),
+        })
+        .unwrap(),
+        genesis,
+    };
+    let created = change.create_events(&mut tx, &[event]).unwrap();
+    tx.commit().unwrap();
+    let published = change.publish();
+    assert!(
+        alice
+            .storage()
+            .has_sync_obligations(&bob.peer_id(), &topic)
+            .unwrap()
+    );
+    published.follow_up();
+    reaches(created[0].id).await;
+    alice.shutdown_iroh().await;
+    bob.shutdown_iroh().await;
+}
