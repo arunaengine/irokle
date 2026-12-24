@@ -40,7 +40,7 @@ const ACK_SIGNING_DOMAIN: &[u8] = b"irokle/sync-ack/2";
 
 /// Wire contract this build speaks. Version 2 bounds the actors a request describes by a
 /// window and names the positions a page needed. Older peers are refused before any message.
-pub const SYNC_PROTOCOL: &str = "irokle/sync/2";
+pub const SYNC_PROTOCOL: &str = "irokle/sync/3";
 
 /// Actors a topic may hold before a member's first write is refused. A summary of
 /// up to [`SUMMARY_ACTORS`] fits one frame, which leaves room for concurrent first

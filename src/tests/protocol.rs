@@ -554,8 +554,8 @@ async fn lost_reply_retransmits() {
 /// A peer offering only the previous protocol cannot open a sync connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_protocol_refused() {
-    assert_eq!(crate::sync::SYNC_PROTOCOL, "irokle/sync/2");
-    assert_eq!(crate::net::IROKLE_SYNC_ALPN, b"irokle/sync/2");
+    assert_eq!(crate::sync::SYNC_PROTOCOL, "irokle/sync/3");
+    assert_eq!(crate::net::IROKLE_SYNC_ALPN, b"irokle/sync/3");
     let alice = peer(
         bind(None).await,
         net::IrohRuntimeConfig::default(),

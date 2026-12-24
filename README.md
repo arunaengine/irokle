@@ -141,7 +141,7 @@ async fn connect(
 }
 ```
 
-The Irokle ALPN is `irokle/sync/2`. The builder configures it automatically when networking is enabled.
+The Irokle ALPN is `irokle/sync/3`. The builder configures it automatically when networking is enabled.
 
 Automatic acceptance admits unknown topics only from peers in `peer_whitelist`. The whitelist starts empty. Add trusted introducers through the builder or node whitelist methods. Set the whitelist to `None` only when unrestricted topic introduction is intended.
 
