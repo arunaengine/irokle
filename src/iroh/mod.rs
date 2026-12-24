@@ -2182,6 +2182,13 @@ impl<S: Storage> SharedNet<S> {
             let members = &view.state.members;
             let shared = members.contains(&peer_id) && members.contains(&self.node.peer_id());
             let known = (view.ack.as_ref()).filter(|ack| shared && ack.genesis == genesis);
+            // Ops of an earlier series of this node are not sent below, so while the peer may lack
+            // one, only the whole exchange ends a push.
+            let covered = view.clock.iter().all(|(actor, seq)| {
+                *actor == own
+                    || known.is_some_and(|ack| ack.clock.get(actor) >= *seq)
+                    || !actor.belongs_to(topic_id, self.node.peer_id())
+            });
             let known = known.map(|ack| ack.clock.get(&own));
             let mut ops = Vec::new();
             for (_, op_id) in match known {
@@ -2210,8 +2217,8 @@ impl<S: Storage> SharedNet<S> {
             let first = FirstState {
                 fingerprint,
                 proof,
-                own: Some((view.state.genesis, own, seq)),
-                confirmed: known.is_some_and(|known| known >= seq),
+                own: covered.then_some((view.state.genesis, own, seq)),
+                confirmed: covered && known.is_some_and(|known| known >= seq),
             };
             Ok(Some((view.state.event_type_id, ops, first)))
         });

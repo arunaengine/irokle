@@ -261,3 +261,28 @@ fn asked_time_kept() {
         assert_eq!(due > tokio::time::Instant::now(), later, "clean: {clean}");
     }
 }
+
+/// A node restored from a backup owes its peer an op of its earlier series. A push brings it,
+/// although the new series has none yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_after_restore() {
+    let mut pair = pair().await;
+    let topic_id = pair.topics[0];
+    publish(&pair.alice, topic_id, 1, 10);
+    let endpoint = pair.net.endpoint().clone();
+    pair.alice = Irokle::builder()
+        .with_storage(pair.alice.storage().clone())
+        .with_iroh_secret_key(endpoint.secret_key())
+        .with_author_series(7)
+        .build()
+        .unwrap();
+    pair.net = Arc::new(IrohNet::new(endpoint, pair.alice.clone()).unwrap());
+
+    pair.push().await;
+    assert_eq!(clock(&pair.alice, topic_id), clock(&pair.bob, topic_id));
+    // Now that bob has shown it, the next push needs no exchange.
+    let streams = pair.net.outbound_sync_streams();
+    pair.push().await;
+    assert_eq!(pair.net.outbound_sync_streams(), streams);
+    pair.shutdown().await;
+}
