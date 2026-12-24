@@ -155,9 +155,9 @@ impl<S: Storage> Irokle<S> {
         self.oplog.storage()
     }
 
-    /// Hands sync data sent to this node or a clone, also by the transport, to `receive`, which can
-    /// add rows of the application, must ack only committed data, and must not keep a clone of the
-    /// node. The one it is given admits by itself. The first receiver stays: later calls do nothing.
+    /// Hands sync data for this node or a clone, also from the transport, to `receive`. It may add
+    /// rows, must ack only committed data and keep no clone. The node it is given admits by itself.
+    /// The first receiver stays. Data from before it, as during `build`, is stored without it.
     pub fn with_receiver(
         self,
         receive: impl Fn(&Self, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync + 'static,
