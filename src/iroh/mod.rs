@@ -703,12 +703,11 @@ impl<S: Storage> SharedNet<S> {
                 Err(error) => unreachable |= is_unreachable(error),
             }
         }
-        let returned = reached && self.node.peer_demoted(&peer_id);
         if !self.node.note_peer_outcome(peer_id, reached, unreachable) {
             return;
         }
-        if returned {
-            self.resync_scheduler.note_returned(peer_id);
+        if reached {
+            self.resync_scheduler.returned.notify_one();
         }
         for topic_id in self
             .resync_scheduler
@@ -940,6 +939,7 @@ impl<S: Storage> IrohNet<S> {
         }
         let net = Arc::downgrade(self);
         let notify = self.resync_scheduler.notifier();
+        let returned = Arc::clone(&self.resync_scheduler.returned);
         let runtime = IrohRuntimeConfig {
             resync_interval: interval,
             ..self.runtime
@@ -966,11 +966,10 @@ impl<S: Storage> IrohNet<S> {
             let mut full_sweep = Box::pin(tokio::time::sleep_until(
                 tokio::time::Instant::now() + EMPTY_RESYNC_SLEEP,
             ));
+            let mut rechecks = tokio::task::JoinSet::new();
+            rechecks.spawn(run_rechecks(Weak::clone(&net), returned, runtime));
             let mut syncs = tokio::task::JoinSet::new();
             loop {
-                if let Some(current) = net.upgrade() {
-                    current.recheck_returned();
-                }
                 if !dispatch_due_resyncs(&net, &mut syncs, runtime) {
                     break;
                 }
@@ -1037,10 +1036,12 @@ impl<S: Storage> IrohNet<S> {
             }
             syncs.abort_all();
             sweeps.abort_all();
+            rechecks.abort_all();
             // Draining lets every aborted batch release its own claims before a
             // replacement loop may start.
             while syncs.join_next().await.is_some() {}
             while sweeps.join_next().await.is_some() {}
+            while rechecks.join_next().await.is_some() {}
         })))
     }
 }
@@ -1260,17 +1261,23 @@ impl<S: Storage> IrohNet<S> {
 }
 
 impl<S: Storage> SharedNet<S> {
-    fn schedule_missed(&self, peers: &BTreeSet<PeerId>) -> io::Result<()> {
-        for topic in self.node.storage().list_topics().map_err(invalid_data)? {
+    /// Schedules what chosen peers miss in the topics with more candidates than selection takes:
+    /// only there a write can have passed over a peer that is chosen now.
+    fn schedule_rechecks(&self) -> io::Result<()> {
+        let (local, storage) = (self.node.peer_id(), self.node.storage());
+        let passes_over = |state: &crate::storage::TopicState| {
+            let others = state.members.iter().filter(|peer| **peer != local);
+            others.count() > state.replication_policy.max_sync_peers
+        };
+        for topic in storage.list_topics().map_err(invalid_data)? {
             let topic_id = topic.topic_id;
-            for peer_id in peers {
-                match self.target_needs_sync(*peer_id, topic_id) {
-                    Ok(true) => self.schedule_resync(*peer_id, topic_id),
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%peer_id, %topic_id, %error, "skipping one topic of a returned peer")
-                    }
-                }
+            let state = storage.topic_state(&topic_id).map_err(invalid_data);
+            let rechecked = state.and_then(|state| match state {
+                Some(state) if passes_over(&state) => self.schedule_topic_recheck(topic_id),
+                _ => Ok(0),
+            });
+            if let Err(error) = rechecked {
+                tracing::warn!(%topic_id, %error, "skipping one topic of a recheck");
             }
         }
         Ok(())
@@ -1320,23 +1327,6 @@ impl<S: Storage> IrohNet<S> {
             .and_then(|scheduled| scheduled);
         self.spawn_quarantine();
         scheduled
-    }
-
-    /// Schedules in the background what the returned peers still miss of any topic: while they were
-    /// passed over, no write chose them as targets.
-    fn recheck_returned(self: &Arc<Self>) {
-        let peers = self.resync_scheduler.take_returned();
-        if peers.is_empty() {
-            return;
-        }
-        let (net, task) = (Arc::clone(self), self.tasks.track());
-        tokio::spawn(async move {
-            let _task = task;
-            let job = net.run_job(Lane::Control, move |shared| shared.schedule_missed(&peers));
-            if let Err(error) = job.await.and_then(|checked| checked) {
-                tracing::warn!(%error, "failed to recheck the topics of a returned peer");
-            }
-        });
     }
 
     /// Quarantine every topic in one owned background job, one topic per
@@ -3336,7 +3326,15 @@ impl<S: Storage> IrohNet<S> {
             Ok(())
         })
         .await
-        .map_err(|_| timed_out("sync stream timed out"))?
+        .map_err(|_| timed_out("sync stream timed out"))
+        .flatten()?;
+        let noted = self.run_job(Lane::Control, move |shared| {
+            shared.note_peer_reachable(peer_from_endpoint(peer));
+        });
+        if let Err(error) = noted.await {
+            tracing::warn!(%peer, %error, "failed to record a reachable peer");
+        }
+        Ok(())
     }
 }
 
@@ -3725,6 +3723,35 @@ impl Drop for OutboundSlot {
     }
 }
 
+/// Rechecks the topics after peers returned, one pass at a time and each at least one backoff
+/// after the last. Returns during a pass share the next one; a failed pass is tried again.
+async fn run_rechecks<S: Storage>(
+    net: Weak<IrohNet<S>>,
+    returned: Arc<tokio::sync::Notify>,
+    runtime: IrohRuntimeConfig,
+) {
+    let first = runtime.resync_initial_backoff.max(Duration::from_millis(1));
+    let mut backoff = first;
+    loop {
+        returned.notified().await;
+        let Some(current) = net.upgrade() else {
+            return;
+        };
+        let pass = current.run_job(Lane::Control, |shared| shared.schedule_rechecks());
+        backoff = match pass.await.flatten() {
+            Ok(()) => first,
+            Err(error) => {
+                tracing::warn!(%error, "failed to recheck the topics after a peer returned");
+                returned.notify_one();
+                let longest = runtime.resync_max_backoff.max(first);
+                backoff.saturating_mul(2).min(longest)
+            }
+        };
+        drop(current);
+        tokio::time::sleep(backoff).await;
+    }
+}
+
 /// The loop's next wake deadline. With every slot taken there is nothing to
 /// dispatch, so no due deadline is armed and an expired one cannot spin.
 fn next_resync_wake(scheduler: &ResyncScheduler, in_flight: usize) -> tokio::time::Instant {
@@ -3861,13 +3888,6 @@ async fn handle_connection<S: Storage>(
                     let _task = task;
                     if let Err(error) = current.handle_stream(peer, recv, send).await {
                         tracing::warn!(%peer, %error, "failed to handle iroh sync stream");
-                    } else if let Err(error) = current
-                        .run_job(Lane::Control, move |shared| {
-                            shared.note_peer_reachable(peer_from_endpoint(peer));
-                        })
-                        .await
-                    {
-                        tracing::warn!(%peer, %error, "failed to record a reachable peer");
                     }
                 });
             }
@@ -4923,6 +4943,67 @@ mod tests {
             .build()
             .unwrap();
         Arc::new(IrohNet::new(endpoint, node).unwrap())
+    }
+
+    /// Any peer's failure or return can move the choice of a topic. Once the peer that was passed
+    /// over is chosen again, whoever returned, it is brought the write it missed.
+    #[tokio::test]
+    async fn rechecks_restored_peer() {
+        use crate::tests::support::Note;
+
+        for others in [0, 3] {
+            let net = test_net().await;
+            let topic_id = net
+                .node
+                .create_topic::<Note>(crate::TopicConfig {
+                    initial_peers: [peer(1), peer(2)].into(),
+                    replication_policy: crate::ReplicationPolicy::all().with_max_sync_peers(1),
+                })
+                .unwrap()
+                .id();
+            let state = net.node.storage().topic_state(&topic_id).unwrap().unwrap();
+            let selected = || net.node.sync_peers(topic_id, &state);
+            let preferred = selected()[0];
+            let other = peer(3);
+            let failures = if others == 0 { 1 } else { 2 };
+            for failed in [vec![preferred; failures], vec![other; others]].concat() {
+                net.note_outcome(failed, [Err(&timed_out("offline"))]);
+            }
+            assert_ne!(selected(), [preferred], "{others} others");
+
+            let node = net.node.clone().with_net(Arc::clone(&net));
+            let topic = node.open_topic::<Note>(topic_id).unwrap();
+            let text = "written meanwhile".into();
+            topic.publish(Note { text }).unwrap();
+            let queued = || net.resync_scheduler.target_state(preferred, topic_id);
+            assert!(queued().is_none(), "{others} others");
+
+            for returned in [preferred, other] {
+                net.note_peer_reachable(returned);
+                let request = net.resync_scheduler.returned.notified();
+                if tokio::time::timeout(Duration::ZERO, request).await.is_ok() {
+                    net.schedule_rechecks().unwrap();
+                }
+            }
+            assert_eq!(selected(), [preferred], "{others} others");
+            assert!(queued().is_some(), "{others} others: never scheduled");
+            net.shutdown().await;
+        }
+    }
+
+    /// A pass over the topics that fails is requested again, after a pause.
+    #[tokio::test]
+    async fn failed_recheck_repeats() {
+        let net = test_net().await;
+        let returned = Arc::clone(&net.resync_scheduler.returned);
+        net.control_lane.close();
+        returned.notify_one();
+        let passes = run_rechecks(Arc::downgrade(&net), Arc::clone(&returned), net.runtime);
+        let paused = tokio::time::timeout(Duration::ZERO, passes).await;
+        assert!(paused.is_err(), "the passes ended");
+        let request = tokio::time::timeout(Duration::ZERO, returned.notified()).await;
+        request.expect("the failed pass is forgotten");
+        net.shutdown().await;
     }
 
     /// A net over gated storage, with no loops running.

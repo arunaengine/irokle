@@ -500,6 +500,9 @@ async fn lost_reply_retransmits() {
         Arc::new(net::IrohNet::new_with_config(bob_endpoint, bob.clone(), runtime).unwrap());
     let bob_addr = ready_addr(bob_net.endpoint()).await;
     let lossy = Arc::clone(&bob_net);
+    // A stream served by hand shows that its peer is reachable, too.
+    let (bob_node, alice_peer) = (bob.clone(), alice.node.peer_id());
+    bob_node.note_peer_outcome(alice_peer, false, true);
     let responder = tokio::spawn(async move {
         let incoming = lossy.endpoint().accept().await.unwrap();
         let connection = incoming.await.unwrap();
@@ -508,6 +511,7 @@ async fn lost_reply_retransmits() {
             .handle_stream(connection.remote_id(), recv, send)
             .await
             .unwrap();
+        assert_eq!(bob_node.peer_health().failures(&alice_peer), 0);
         let (_send, mut recv) = connection.accept_bi().await.unwrap();
         recv.read_to_end(64 * 1024 * 1024).await.unwrap();
         connection.close(0u32.into(), b"reply lost");
