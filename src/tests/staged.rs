@@ -7,7 +7,7 @@ use commonstorage::{
     Database, Durability, ErrorKind, Failure, Keyspace, KeyspaceOptions, Readable,
 };
 
-use crate::storage::{DatabaseStorage, StoragePressure, TopicView};
+use crate::storage::{DatabaseStorage, StoragePressure, SyncStatusUpdate, TopicView};
 use crate::sync::SyncData;
 use crate::tests::support::*;
 use crate::{BoundEvent, MAX_EVENT_BYTES, PayloadBatch, StagedChange, TopicEviction};
@@ -313,6 +313,13 @@ fn reset_joins_change() {
             ops: winner.2.clone(),
         };
         let source = peers[usize::from(winner.0) - 1];
+        let told = SyncStatusUpdate {
+            failed_attempts: 1,
+            ..SyncStatusUpdate::default()
+        };
+        (node.storage().update_sync_status(&source, &topic, &told)).unwrap();
+        let known = node.storage().sync_statuses(&topic).unwrap();
+        assert_eq!(known.len(), 1);
         let mut change = node.begin_change([topic]).unwrap();
         let mut tx = db.transaction().unwrap();
         let own = [note_event(&node, (topic, loser.2[0].id), "own")];
@@ -322,6 +329,9 @@ fn reset_joins_change() {
         assert!(refused.contains("in a change of its own"), "{refused}");
         assert_eq!(tx.commit().unwrap_err().kind(), ErrorKind::Invalid);
         drop(change);
+        assert_eq!(node.storage().sync_statuses(&topic).unwrap(), known);
+        assert_held(node.storage(), topic);
+        assert!(node.storage().holds_topic(&topic));
 
         let mut change = node.begin_change([topic]).unwrap();
         let mut tx = db.transaction().unwrap();

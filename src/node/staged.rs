@@ -109,7 +109,8 @@ impl StagedChange {
         let mut earlier = self.staged.iter().flat_map(|staged| &staged.ops);
         if staged.eviction.is_some() && earlier.any(|op| op.signed.body.topic_id == topic_id) {
             // The change would name ops that the reset takes back.
-            self.node.oplog.spoil_staged(tx);
+            self.staged.push(staged);
+            self.spoil(tx);
             return Err(Error::Storage(format!(
                 "receive the reset of topic {topic_id} in a change of its own"
             )));
@@ -117,7 +118,8 @@ impl StagedChange {
         if !staged.ops.is_empty()
             && let Err(error) = admitted(tx, &staged.ops)
         {
-            self.node.oplog.spoil_staged(tx);
+            self.staged.push(staged);
+            self.spoil(tx);
             return Err(error);
         }
         let accepted = staged.ops.iter().map(|op| op.id);
@@ -129,6 +131,14 @@ impl StagedChange {
         });
         self.staged.push(staged);
         Ok(())
+    }
+
+    /// Makes the commit of `tx` fail, which proves that nothing of this change is stored.
+    fn spoil(&mut self, tx: &mut WriteTransaction) {
+        self.node.oplog.spoil_staged(tx);
+        for staged in self.staged.drain(..) {
+            staged.rows.refuse();
+        }
     }
 
     /// Charges `bytes` of rows that the caller adds to the same transaction to the disk budget of
