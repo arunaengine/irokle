@@ -155,7 +155,7 @@ Call `shutdown_iroh().await` during orderly shutdown. It closes the endpoint and
 
 Iroh-backed nodes run periodic bounded anti-entropy sync. Publishing with asynchronous replication records obligations for selected peers and wakes the same sync machinery. Failed attempts remain visible and are retried.
 
-`IrohNet::sync_topics_now` brings both sides to the same state. `IrohNet::push_topics_now` only brings a peer what this node wrote and asks for nothing back. Its first message carries the new operations together with a fingerprint of the state with them, so a peer that already holds what they depend on confirms them within one exchange. Received operations go on to other members at once, except to those the sender syncs with itself: these get `resync_initial_backoff` to hear from the sender first. `IrohNet::with_received_sink` tells an application which topics got operations from its own syncs, also from those in the background.
+`IrohNet::sync_topics_now` brings both sides to the same state. `IrohNet::push_topics_now` brings a peer what this node wrote. Its first message carries the new operations together with a fingerprint of the state with them, so a peer that already holds what they depend on confirms them within one exchange. A push that needs more than this exchange goes on like a sync, which may also fetch operations of the peer. Received operations go on to other members at once, except to those the sender syncs with itself: these get `resync_initial_backoff` to hear from the sender first. `IrohNet::with_received_sink` tells an application which topics got operations from its own syncs, also from those in the background.
 
 ```rust
 let statuses = node.sync_status(topic_id)?;

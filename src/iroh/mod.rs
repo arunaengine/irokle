@@ -1549,9 +1549,9 @@ impl<S: Storage> IrohNet<S> {
         self.exchange_topics(peer, topic_ids, false).await
     }
 
-    /// Brings one peer the ops this node wrote to `topic_ids`, and asks for nothing back: a topic
-    /// is `Ok` once the peer confirmed them, which takes one exchange unless the peer lacks what
-    /// they depend on. Other results are those of [`Self::sync_topics_now`].
+    /// Brings one peer the ops this node wrote to `topic_ids`: a topic is `Ok` once the peer has
+    /// confirmed them, mostly within one exchange. A push too large for it, or of ops whose
+    /// dependencies the peer lacks, goes on as [`Self::sync_topics_now`] does and may also fetch.
     pub async fn push_topics_now(
         &self,
         peer: iroh::EndpointAddr,
