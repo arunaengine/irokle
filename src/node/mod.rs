@@ -971,7 +971,18 @@ impl<S: Storage> Irokle<S> {
     /// Appends events of many topics, signed by this node, in one transaction or not at all; see
     /// [`Oplog::create_events`]. Like that call it schedules no replication.
     pub fn create_events(&self, events: &[BoundEvent]) -> Result<Vec<Op>> {
+        self.check_actors(events)?;
         self.oplog.create_events(events, &self.config.signer)
+    }
+
+    /// Refuses events that name another actor than [`Self::own_actor`]. One of an earlier series
+    /// would take a number that a peer may know already.
+    fn check_actors(&self, events: &[BoundEvent]) -> Result<()> {
+        let mut events = events.iter();
+        match events.all(|event| event.actor_id == self.own_actor(event.topic_id)) {
+            true => Ok(()),
+            false => Err(Error::ActorAuthorMismatch),
+        }
     }
 
     pub(crate) fn publish_event<E: Event>(

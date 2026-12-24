@@ -697,3 +697,25 @@ fn parallel_changes(place: &Place, durability: Durability, events: usize) {
     }
     assert_eq!(stored, appended + writers.len() * topics.len() * events);
 }
+
+/// A restored node signs nothing for its earlier series, neither at once nor in a change.
+#[test]
+fn rejects_stale_series() {
+    let db = Database::memory();
+    let (before, _) = shared_node(&db, 1);
+    let topic = note_topic(&before, &[]);
+    let events = [note_event(&before, topic, "stale")];
+    let restored = Irokle::builder()
+        .with_storage(before.storage().clone())
+        .with_signer(before.signer().clone())
+        .with_author_series(7)
+        .build()
+        .unwrap();
+    let batch = restored.create_events(&events);
+    assert!(matches!(batch, Err(Error::ActorAuthorMismatch)));
+
+    let mut change = restored.begin_change([topic.0]).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let staged = change.create_events(&mut tx, &events);
+    assert!(matches!(staged, Err(Error::ActorAuthorMismatch)));
+}

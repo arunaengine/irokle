@@ -68,6 +68,7 @@ impl StagedChange {
         events: &[BoundEvent],
     ) -> Result<Vec<Op>> {
         let node = &self.node;
+        node.check_actors(events)?;
         node.validate_concern(&node.config.default_write_concern)?;
         let owed = |source: Option<PeerId>, entries: &[(Op, OpMeta)], state: &TopicState| match node
             .config
