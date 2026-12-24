@@ -126,9 +126,9 @@ impl<T: Clone> Slot<T> {
         self.value = None;
     }
 
-    fn close(&mut self, mark: Option<u64>) {
+    fn close(&mut self, mark: u64) {
         self.open = self.open.saturating_sub(1);
-        self.stamp = mark.unwrap_or(self.stamp);
+        self.stamp = mark;
     }
 
     /// Ends the commit that began at `begun` and keeps `value` if no other one came near it.
@@ -325,7 +325,7 @@ impl TopicCache {
         state.marks += 1;
         let mark = state.marks;
         for dropped in decided {
-            state.close(&dropped.touched, Some(mark));
+            state.close(&dropped.touched, mark);
         }
     }
 
@@ -443,19 +443,19 @@ impl State {
     }
 
     /// Ends dropped changes that `touched`, whose commit began at `begun`, made impossible: it
-    /// wrote heads that they had read before.
-    fn settle_dropped(&mut self, begun: u64, touched: &Touched) {
+    /// wrote heads that they had read before. A snapshot older than `mark` may have missed them.
+    fn settle_dropped(&mut self, begun: u64, mark: u64, touched: &Touched) {
         let voided = |dropped: &mut Dropped| {
             let mut topics = dropped.touched.rows.keys();
             dropped.mark < begun && topics.any(|id| touched.rows.get(id) == Some(&true))
         };
         for dropped in self.dropped.extract_if(.., voided).collect::<Vec<_>>() {
-            self.close(&dropped.touched, None);
+            self.close(&dropped.touched, mark);
         }
     }
 
     /// Takes back the marks of a dropped change, and refuses snapshots older than `mark`.
-    fn close(&mut self, touched: &Touched, mark: Option<u64>) {
+    fn close(&mut self, touched: &Touched, mark: u64) {
         for topic_id in touched.rows.keys() {
             self.change(topic_id, |entry| entry.rows.close(mark));
         }
@@ -483,9 +483,9 @@ impl Marks {
             return;
         };
         let mut state = self.cache.lock();
-        state.settle_dropped(self.begun, &touched);
         state.marks += 1;
         let (begun, mark) = (self.begun, state.marks);
+        state.settle_dropped(begun, mark, &touched);
         for topic_id in touched.rows.keys() {
             let rows = kept.rows.remove(topic_id);
             let fitting = rows.filter(|rows| rows.bytes() <= MAX_TOPIC_BYTES);

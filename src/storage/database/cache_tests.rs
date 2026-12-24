@@ -116,7 +116,26 @@ fn unknown_outcome_blocks() {
     assert_eq!(refill(3), None, "a commit without the heads");
     let after = cache.begin(touching(topic, true));
     after.applied(leaving(&rows(topic, 4, 1)));
-    assert_eq!(held(&cache, &topic, cache.mark()), Some(4));
+    assert_eq!(refill(4), Some(4));
+}
+
+/// A dropped change may have been committed. A snapshot from before that cannot bring back the rows
+/// of its other topics once a commit of one topic has ended it.
+#[test]
+fn ended_drop_restamps() {
+    let (cache, shared, other) = (cache(), topic(1), topic(2));
+    let mut touched = touching(shared, true);
+    touched.rows.insert(other, true);
+    let dropped = cache.begin(touched);
+    let early = cache.mark();
+    drop(dropped);
+    let later = cache.begin(touching(shared, true));
+    later.applied(leaving(&rows(shared, 2, 1)));
+    cache.keep_rows(&other, early, &rows(other, 1, 1));
+    let stamp = cache.mark();
+    assert_eq!(held(&cache, &other, stamp), None, "an older snapshot");
+    cache.keep_rows(&other, stamp, &rows(other, 2, 1));
+    assert_eq!(held(&cache, &other, stamp), Some(2));
 }
 
 /// A dropped change is over once a later snapshot shows its op, another one in its place or a
