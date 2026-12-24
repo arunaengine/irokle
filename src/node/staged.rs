@@ -182,8 +182,9 @@ impl StagedChange {
 }
 
 impl PublishedChange {
-    /// Admits buffered ops that waited for this change and wakes the peers that are owed any of
-    /// it, from any thread. Without it they wait for the next change of the topic or the sweep.
+    /// Admits buffered ops that waited for this change and wakes the peers that are owed any of it
+    /// or may hold what it waits for, from any thread. Without it they wait for the next change of
+    /// the topic or the sweep.
     pub fn follow_up(&self) {
         let node = &self.node;
         let forward = |source: Option<PeerId>, entries: &[(Op, OpMeta)], state: &TopicState| {
@@ -194,7 +195,10 @@ impl PublishedChange {
             tracing::debug!(%error, "buffered ops wait for a later pass");
         }
         let created = self.created.iter().map(|op| op.signed.body.topic_id);
-        for topic_id in created.collect::<BTreeSet<_>>() {
+        // Data that was only buffered waits for an op that another peer may hold.
+        let buffered = self.received.iter().filter(|data| data.accepted.is_empty());
+        let topics = created.chain(buffered.map(|data| data.topic_id));
+        for topic_id in topics.collect::<BTreeSet<_>>() {
             node.recheck_topic(topic_id, "staged replication wake failed");
         }
         for data in self

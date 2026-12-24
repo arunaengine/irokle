@@ -199,6 +199,46 @@ async fn forwards_wait_direct() {
     panic!("only one kind of target was found: {seen:?}");
 }
 
+/// Ops that a change could only buffer wait for a dependency that another member may hold, so the
+/// change wakes the exchange with it.
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn buffered_change_wakes() {
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay);
+    let endpoint = endpoint.bind().await.unwrap();
+    let db = commonstorage::Database::memory();
+    let alice = Irokle::builder().with_database(db.clone()).unwrap();
+    let alice = alice.with_iroh_secret_key(endpoint.secret_key());
+    let alice = alice.build().unwrap();
+    let [bob, carol] = [2, 3].map(crate::tests::support::node);
+    let config = crate::TopicConfig {
+        initial_peers: [bob.peer_id(), carol.peer_id()].into(),
+        ..crate::TopicConfig::default()
+    };
+    let topic_id = alice.create_topic::<Note>(config).unwrap().id();
+    let ops = crate::oplog::topological(alice.storage(), &topic_id).unwrap();
+    bob.oplog().receive_ops(ops).unwrap();
+    publish(&bob, topic_id, 2, 10);
+    let mut ops = crate::oplog::topological(bob.storage(), &topic_id).unwrap();
+    let net = Arc::new(IrohNet::new(endpoint, alice.clone()).unwrap());
+    let alice = alice.with_net(Arc::clone(&net));
+
+    let mut change = alice.begin_change([topic_id]).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let ops = ops.split_off(2);
+    let data = SyncData { topic_id, ops };
+    let received = change.receive_data(&mut tx, bob.peer_id(), data, |_, _| Ok(()));
+    received.unwrap();
+    tx.commit().unwrap();
+    let published = change.publish();
+    assert!(published.received[0].accepted.is_empty());
+    let asked = || net.resync_scheduler.target_state(carol.peer_id(), topic_id);
+    assert!(asked().is_none());
+    published.follow_up();
+    assert!(asked().is_some(), "nobody is asked for the dependency");
+    net.shutdown().await;
+}
+
 /// Work asked for during an attempt keeps its own time, so a steady stream of received ops does
 /// not turn into a steady stream of exchanges.
 #[test]
