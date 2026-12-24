@@ -38,8 +38,9 @@ pub use types::{
 
 const ACK_SIGNING_DOMAIN: &[u8] = b"irokle/sync-ack/2";
 
-/// Wire contract this build speaks. Version 2 bounds the actors a request describes by a
-/// window and names the positions a page needed. Older peers are refused before any message.
+/// Wire contract this build speaks. In version 3 the first messages bring the sender's new ops and
+/// a fingerprint of the state with them, and a member may write under actors of several series.
+/// Older peers are refused before any message.
 pub const SYNC_PROTOCOL: &str = "irokle/sync/3";
 
 /// Actors a topic may hold before a member's first write is refused. A summary of
@@ -141,7 +142,8 @@ impl<S: Storage> SyncEngine<S> {
         }
     }
 
-    pub(crate) fn with_series(mut self, series: u32) -> Self {
+    /// The series in which this peer writes, see [`crate::IrokleBuilder::with_author_series`].
+    pub fn with_series(mut self, series: u32) -> Self {
         self.series = series;
         self
     }

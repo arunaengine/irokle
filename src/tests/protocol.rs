@@ -563,7 +563,7 @@ async fn old_protocol_refused() {
     );
     let alice_addr = serve(&alice).await;
     let old = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
-        .alpns(vec![b"irokle/sync/1".to_vec()])
+        .alpns(vec![b"irokle/sync/2".to_vec()])
         .bind()
         .await
         .unwrap();
@@ -591,7 +591,7 @@ async fn old_protocol_refused() {
 
     let connected = tokio::time::timeout(
         Duration::from_secs(30),
-        old.connect(alice_addr, b"irokle/sync/1"),
+        old.connect(alice_addr, b"irokle/sync/2"),
     )
     .await
     .expect("the handshake ends instead of hanging");
