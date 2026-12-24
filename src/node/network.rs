@@ -421,11 +421,6 @@ impl<S: Storage> Irokle<S> {
         }
     }
 
-    /// Whether selection passes `peer_id` over after its failures.
-    pub(crate) fn peer_demoted(&self, peer_id: &PeerId) -> bool {
-        self.peer_health.with_view(|health| health.demoted(peer_id))
-    }
-
     /// Record one attempt's reachability, however many topics it served. Reaching the peer
     /// clears its failures; otherwise an unreachable result, as classed by the transport,
     /// adds one. Returns whether selection changed.

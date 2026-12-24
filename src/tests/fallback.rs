@@ -236,7 +236,7 @@ async fn returned_peer_served() {
         .unwrap();
     // One of the two peers takes each topic; without failures it is the one that is down.
     let write = || {
-        loop {
+        let drawn = (0..200).find_map(|_| {
             let topic = alice
                 .create_topic::<Note>(TopicConfig {
                     initial_peers: [down, up_peer].into(),
@@ -244,12 +244,12 @@ async fn returned_peer_served() {
                 })
                 .unwrap();
             let state = alice.storage().topic_state(&topic.id()).unwrap().unwrap();
-            if node::select_sync_peers(topic.id(), alice_peer, &state) == [down] {
-                let text = "written meanwhile".into();
-                topic.publish(Note { text }).unwrap();
-                break topic.id();
-            }
-        }
+            (node::select_sync_peers(topic.id(), alice_peer, &state) == [down]).then_some(topic)
+        });
+        let topic = drawn.expect("no topic prefers the down peer");
+        let text = "written meanwhile".into();
+        topic.publish(Note { text }).unwrap();
+        topic.id()
     };
     let owed = |topic_id| alice.storage().has_sync_obligations(&down, &topic_id);
     let queued = write();
@@ -259,12 +259,12 @@ async fn returned_peer_served() {
     })
     .await;
     // Now and then selection probes a peer that is passed over, which leaves work for it.
-    let missed = loop {
-        let topic_id = write();
-        if !owed(topic_id).unwrap() {
-            break topic_id;
-        }
-    };
+    let mut missed = queued;
+    wait_until("every write left work for the down peer", || {
+        missed = write();
+        !owed(missed).unwrap()
+    })
+    .await;
     wait_until("the other peer never got the write", || {
         holds(&up, &alice, missed)
     })

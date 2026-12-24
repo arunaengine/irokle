@@ -113,7 +113,7 @@ impl<'a> PeerHealth<'a> {
         Self::new(&NO_ATTEMPTS, 0)
     }
 
-    pub(super) fn demoted(&self, peer: &PeerId) -> bool {
+    fn demoted(&self, peer: &PeerId) -> bool {
         self.attempts
             .get(peer)
             .is_some_and(|failures| *failures >= PEER_FAILURE_LIMIT)
