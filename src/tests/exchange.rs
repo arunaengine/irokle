@@ -261,6 +261,15 @@ fn fingerprints_share_commit() {
 #[cfg(feature = "database")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staged_change_syncs() {
+    for kind in built_kinds() {
+        println!("database {kind}");
+        let folder = tempfile::tempdir().unwrap();
+        sync_staged(Place::new(kind, folder.path()).database()).await;
+    }
+}
+
+#[cfg(feature = "database")]
+async fn sync_staged(db: commonstorage::Database) {
     let lookup = iroh::address_lookup::memory::MemoryLookup::new();
     let bind = || {
         iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
@@ -272,7 +281,6 @@ async fn staged_change_syncs() {
     for endpoint in &endpoints {
         lookup.add_endpoint_info(ready_addr(endpoint).await);
     }
-    let db = commonstorage::Database::memory();
     let [first, second] = endpoints;
     let bob = Irokle::builder().without_peer_whitelist().with_net(second);
     let bob = bob.build().unwrap();
@@ -299,8 +307,6 @@ async fn staged_change_syncs() {
     };
     let genesis = genesis_of(alice.storage(), &topic).unwrap();
     reaches(genesis).await;
-    let mut change = alice.begin_change([topic]).unwrap();
-    let mut tx = db.transaction().unwrap();
     let event = crate::BoundEvent {
         topic_id: topic,
         actor_id: actor_id_for(topic, alice.peer_id()),
@@ -310,17 +316,27 @@ async fn staged_change_syncs() {
         .unwrap(),
         genesis,
     };
-    let created = change.create_events(&mut tx, &[event]).unwrap();
-    tx.commit().unwrap();
-    let published = change.publish();
-    assert!(
-        alice
-            .storage()
-            .has_sync_obligations(&bob.peer_id(), &topic)
-            .unwrap()
-    );
+    let events = [event];
+    // The answer of the peer to the genesis may be stored before the commit, which then conflicts.
+    let published = loop {
+        let mut change = alice.begin_change([topic]).unwrap();
+        let mut tx = db.transaction().unwrap();
+        change.create_events(&mut tx, &events).unwrap();
+        match tx.commit() {
+            Ok(()) => break change.publish(),
+            Err(error) if error.is_conflict() => change.refuse(&error),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let id = published.created[0].id;
+    let owed = alice
+        .storage()
+        .has_sync_obligations(&bob.peer_id(), &topic)
+        .unwrap();
+    // An exchange that still runs may have brought the op already.
+    assert!(owed || bob.storage().get_op(&id).unwrap().is_some());
     published.follow_up();
-    reaches(created[0].id).await;
+    reaches(id).await;
     alice.shutdown_iroh().await;
     bob.shutdown_iroh().await;
 }
