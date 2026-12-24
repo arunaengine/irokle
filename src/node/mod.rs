@@ -105,7 +105,8 @@ impl Default for PublishOptions {
 }
 
 /// Admits sync data in place of a node, see [`Irokle::with_receiver`].
-type DataReceiver<S> = dyn Fn(&Irokle<S>, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync;
+type DataReceiver<S> =
+    dyn Fn(&mut Irokle<S>, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync;
 
 #[derive(Clone)]
 pub struct Irokle<S: Storage = MemoryStorage> {
@@ -162,7 +163,16 @@ impl<S: Storage> Irokle<S> {
         self,
         receive: impl Fn(&Self, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync + 'static,
     ) -> Self {
-        let _ = self.receiver.set(Box::new(receive));
+        // The transport keeps a clone from before its network was attached.
+        #[cfg(feature = "iroh")]
+        let net = self.net.as_ref().map(Arc::downgrade);
+        let _ = (self.receiver).set(Box::new(move |node: &mut Self, source, data| {
+            #[cfg(feature = "iroh")]
+            if node.net.is_none() {
+                node.net = net.as_ref().and_then(std::sync::Weak::upgrade);
+            }
+            receive(node, source, data)
+        }));
         self
     }
 
@@ -559,7 +569,7 @@ impl<S: Storage> Irokle<S> {
         if let Some(receive) = self.receiver.get() {
             let mut node = self.clone();
             node.receiver = Arc::default();
-            return receive(&node, source_peer_id, data);
+            return receive(&mut node, source_peer_id, data);
         }
         // Verify each op once up front; staging and the real admission below
         // reuse the result instead of re-running the ed25519 verification.

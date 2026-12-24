@@ -385,6 +385,50 @@ async fn async_obligation_schedule() {
     );
 }
 
+/// The transport holds the node as it was before its network was attached. A receiver that answers
+/// with the node it is given writes with the same concern as one called by the application.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_may_reply() {
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
+        .bind()
+        .await
+        .unwrap();
+    let alice = Irokle::builder()
+        .with_iroh_secret_key(endpoint.secret_key())
+        .without_peer_whitelist()
+        .with_write_concern(WriteConcern::AsyncReplication)
+        .build()
+        .unwrap();
+    let net = Arc::new(net::IrohNet::new(endpoint, alice.clone()).unwrap());
+    let alice = (alice.with_net(net.clone())).with_receiver(|node, source, data| {
+        let topic_id = data.topic_id;
+        let outcome = node.receive_sync_outcome(source, data)?;
+        let text = "reply".into();
+        (node.open_topic::<Note>(topic_id)?).publish(Note { text })?;
+        Ok(outcome)
+    });
+    let key = iroh::SecretKey::from_bytes(&[2; 32]);
+    let bob = (Irokle::builder().with_iroh_secret_key(&key).build()).unwrap();
+    let topic = bob
+        .create_topic::<Note>(TopicConfig {
+            initial_peers: [alice.peer_id()].into(),
+            ..TopicConfig::default()
+        })
+        .unwrap()
+        .id();
+    let data = sync::SyncData {
+        topic_id: topic,
+        ops: oplog::topological(bob.storage(), &topic).unwrap(),
+    };
+    let open = sync::SyncEngine::<MemoryStorage>::open(topic, bob.peer_id(), None);
+    let messages = vec![sync::SyncMessage::Open(open), sync::SyncMessage::Data(data)];
+    net.handle_messages(key.public(), messages).unwrap();
+    assert_eq!(
+        oplog::topological(alice.storage(), &topic).unwrap().len(),
+        2
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_hides_outsider() {
     let alice_endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
