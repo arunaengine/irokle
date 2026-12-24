@@ -1,7 +1,7 @@
 //! Changes that a caller commits together with rows of its own, and what is held in memory
 //! while many of them run at once.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use commonstorage::{
     Database, Durability, ErrorKind, Failure, Keyspace, KeyspaceOptions, Readable,
@@ -495,6 +495,35 @@ fn receiver_joins_rows() {
         }
         assert_held(node.storage(), topic);
     });
+}
+
+/// The clones of a node share its first receiver, also one made before, like the one the transport
+/// keeps. The node that the receiver is given admits by itself.
+#[test]
+fn clones_share_receiver() {
+    let earlier = crate::tests::support::node(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let node = earlier.clone().with_receiver(move |node, source, data| {
+        assert!(counted.fetch_add(1, Ordering::SeqCst) < 2, "called again");
+        node.receive_sync_outcome(source, data)
+    });
+    let node = node.with_receiver(|_, _, _| panic!("a second receiver was called"));
+    let writer = crate::tests::support::node(2);
+    let config = TopicConfig {
+        initial_peers: [node.peer_id()].into(),
+        ..TopicConfig::default()
+    };
+    let topic = writer.create_topic::<Note>(config).unwrap().id();
+    let ops = oplog::topological(writer.storage(), &topic).unwrap();
+    for (count, node) in [(1, &earlier), (2, &node)] {
+        let data = SyncData {
+            topic_id: topic,
+            ops: ops.clone(),
+        };
+        node.receive_sync_data_from(writer.peer_id(), data).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+    }
 }
 
 /// Numbers that differ from call to call but not from run to run.

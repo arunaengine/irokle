@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod ahead;
@@ -115,7 +115,8 @@ pub struct Irokle<S: Storage = MemoryStorage> {
     peer_whitelist: Arc<RwLock<Option<BTreeSet<PeerId>>>>,
     peer_health: Arc<PeerHealthStore>,
     bootstraps: Arc<bootstrap::Bootstraps>,
-    receiver: Option<Arc<DataReceiver<S>>>,
+    /// Shared by all clones, so that the transport's clone finds a receiver that is set later.
+    receiver: Arc<OnceLock<Box<DataReceiver<S>>>>,
     #[cfg(feature = "iroh")]
     net: Option<Arc<crate::net::IrohNet<S>>>,
 }
@@ -140,7 +141,7 @@ impl<S: Storage> Irokle<S> {
             peer_whitelist: Arc::new(RwLock::new(config.peer_whitelist.clone())),
             peer_health: Arc::new(PeerHealthStore::default()),
             bootstraps: Arc::default(),
-            receiver: None,
+            receiver: Arc::default(),
             config,
             #[cfg(feature = "iroh")]
             net: None,
@@ -154,14 +155,14 @@ impl<S: Storage> Irokle<S> {
         self.oplog.storage()
     }
 
-    /// The same node handing all sync data it is sent, also by the transport, to `receive`, which
-    /// can store it together with rows of the application. The node given to `receive` admits by
-    /// itself, as for data of an unknown topic. An ack must speak only for committed data.
+    /// Hands sync data sent to this node or a clone, also by the transport, to `receive`, which can
+    /// add rows of the application, must ack only committed data, and must not keep a clone of the
+    /// node. The one it is given admits by itself. The first receiver stays: later calls do nothing.
     pub fn with_receiver(
-        mut self,
+        self,
         receive: impl Fn(&Self, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync + 'static,
     ) -> Self {
-        self.receiver = Some(Arc::new(receive));
+        let _ = self.receiver.set(Box::new(receive));
         self
     }
 
@@ -555,9 +556,9 @@ impl<S: Storage> Irokle<S> {
         data: SyncData,
         ahead: &Ahead,
     ) -> Result<ReceiveOutcome> {
-        if let Some(receive) = &self.receiver {
+        if let Some(receive) = self.receiver.get() {
             let mut node = self.clone();
-            node.receiver = None;
+            node.receiver = Arc::default();
             return receive(&node, source_peer_id, data);
         }
         // Verify each op once up front; staging and the real admission below
