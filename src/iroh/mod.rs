@@ -703,8 +703,12 @@ impl<S: Storage> SharedNet<S> {
                 Err(error) => unreachable |= is_unreachable(error),
             }
         }
+        let returned = reached && self.node.peer_demoted(&peer_id);
         if !self.node.note_peer_outcome(peer_id, reached, unreachable) {
             return;
+        }
+        if returned {
+            self.resync_scheduler.note_returned(peer_id);
         }
         for topic_id in self
             .resync_scheduler
@@ -964,6 +968,9 @@ impl<S: Storage> IrohNet<S> {
             ));
             let mut syncs = tokio::task::JoinSet::new();
             loop {
+                if let Some(current) = net.upgrade() {
+                    current.recheck_returned();
+                }
                 if !dispatch_due_resyncs(&net, &mut syncs, runtime) {
                     break;
                 }
@@ -1253,6 +1260,22 @@ impl<S: Storage> IrohNet<S> {
 }
 
 impl<S: Storage> SharedNet<S> {
+    fn schedule_missed(&self, peers: &BTreeSet<PeerId>) -> io::Result<()> {
+        for topic in self.node.storage().list_topics().map_err(invalid_data)? {
+            let topic_id = topic.topic_id;
+            for peer_id in peers {
+                match self.target_needs_sync(*peer_id, topic_id) {
+                    Ok(true) => self.schedule_resync(*peer_id, topic_id),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%peer_id, %topic_id, %error, "skipping one topic of a returned peer")
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn schedule_persisted_obligations(&self) -> io::Result<usize> {
         let targets = self
             .node
@@ -1297,6 +1320,23 @@ impl<S: Storage> IrohNet<S> {
             .and_then(|scheduled| scheduled);
         self.spawn_quarantine();
         scheduled
+    }
+
+    /// Schedules in the background what the returned peers still miss of any topic: while they were
+    /// passed over, no write chose them as targets.
+    fn recheck_returned(self: &Arc<Self>) {
+        let peers = self.resync_scheduler.take_returned();
+        if peers.is_empty() {
+            return;
+        }
+        let (net, task) = (Arc::clone(self), self.tasks.track());
+        tokio::spawn(async move {
+            let _task = task;
+            let job = net.run_job(Lane::Control, move |shared| shared.schedule_missed(&peers));
+            if let Err(error) = job.await.and_then(|checked| checked) {
+                tracing::warn!(%error, "failed to recheck the topics of a returned peer");
+            }
+        });
     }
 
     /// Quarantine every topic in one owned background job, one topic per
