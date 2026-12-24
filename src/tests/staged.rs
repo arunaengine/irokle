@@ -288,7 +288,7 @@ fn refused_change_frees() {
 }
 
 /// A genesis that wins resets the topic within the change, with the discarded payloads in the
-/// journal of the same commit.
+/// journal of the same commit. A change that already names ops of the topic cannot take it.
 #[test]
 fn reset_joins_change() {
     each_database(|place| {
@@ -308,13 +308,23 @@ fn reset_joins_change() {
         };
         let (node, rows) = shared_node(&db, loser.0);
         node.oplog().receive_ops(loser.2.clone()).unwrap();
-        let mut change = node.begin_change([topic]).unwrap();
-        let mut tx = db.transaction().unwrap();
         let data = SyncData {
             topic_id: topic,
             ops: winner.2.clone(),
         };
         let source = peers[usize::from(winner.0) - 1];
+        let mut change = node.begin_change([topic]).unwrap();
+        let mut tx = db.transaction().unwrap();
+        let own = [note_event(&node, (topic, loser.2[0].id), "own")];
+        change.create_events(&mut tx, &own).unwrap();
+        let refused = change.receive_data(&mut tx, source, data.clone(), |_, _| Ok(()));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("in a change of its own"), "{refused}");
+        assert_eq!(tx.commit().unwrap_err().kind(), ErrorKind::Invalid);
+        drop(change);
+
+        let mut change = node.begin_change([topic]).unwrap();
+        let mut tx = db.transaction().unwrap();
         let add = |tx: &mut commonstorage::WriteTransaction, admitted: &[Op]| {
             tx.insert(&rows, admitted[1].id.as_ref(), b"applied".as_slice());
             Ok(())

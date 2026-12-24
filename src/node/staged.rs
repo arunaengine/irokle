@@ -106,6 +106,14 @@ impl StagedChange {
             &BTreeSet::new(),
             &forward,
         )?;
+        let mut earlier = self.staged.iter().flat_map(|staged| &staged.ops);
+        if staged.eviction.is_some() && earlier.any(|op| op.signed.body.topic_id == topic_id) {
+            // The change would name ops that the reset takes back.
+            self.node.oplog.spoil_staged(tx);
+            return Err(Error::Storage(format!(
+                "receive the reset of topic {topic_id} in a change of its own"
+            )));
+        }
         if !staged.ops.is_empty()
             && let Err(error) = admitted(tx, &staged.ops)
         {
