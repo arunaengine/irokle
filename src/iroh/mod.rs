@@ -2167,7 +2167,7 @@ impl<S: Storage> SharedNet<S> {
         topic_id: crate::TopicId,
         room: &mut usize,
     ) -> io::Result<(Vec<SyncMessage>, FirstState)> {
-        let own = crate::actor_id_for(topic_id, self.node.peer_id());
+        let own = self.node.own_actor(topic_id);
         let read = self.node.storage().read_snapshot(|read| {
             let Some(view) = read.topic_view(&topic_id, Some(&peer_id))? else {
                 return Ok(None);

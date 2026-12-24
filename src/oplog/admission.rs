@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::storage::{AdmissionEffects, AdmittedBatch, OpMeta, TopicState};
-use crate::{Error, Op, OpBody, OpId, Result, TopicControl, TopicId, TopicPayload, actor_id_for};
+use crate::{Error, Op, OpBody, OpId, Result, TopicControl, TopicId, TopicPayload};
 
 use crate::oplog::membership::{apply_control, materialize_topic_state, merge_states};
 use crate::oplog::pending::{PendingVerdict, pending_meta_for};
@@ -662,7 +662,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         projections: &mut BTreeMap<OpId, Arc<TopicState>>,
     ) -> Result<OpMeta> {
         let body = &op.signed.body;
-        if body.actor_id != actor_id_for(body.topic_id, body.author) {
+        if !body.actor_id.belongs_to(body.topic_id, body.author) {
             return Err(Error::ActorAuthorMismatch);
         }
         if self
@@ -791,7 +791,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         projections: &mut BTreeMap<OpId, Arc<TopicState>>,
     ) -> Result<OpAdmission> {
         let body = &op.signed.body;
-        if body.actor_id != actor_id_for(body.topic_id, body.author) {
+        if !body.actor_id.belongs_to(body.topic_id, body.author) {
             return Err(Error::ActorAuthorMismatch);
         }
         if let Some(prev) = body.actor_prev

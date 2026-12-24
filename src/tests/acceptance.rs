@@ -23,6 +23,7 @@ fn config(signer: Ed25519Signer) -> NodeConfig {
         signer,
         default_write_concern: WriteConcern::Local,
         peer_whitelist: None,
+        author_series: 0,
     }
 }
 

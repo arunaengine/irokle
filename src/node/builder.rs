@@ -70,6 +70,13 @@ impl<S: Storage> IrokleBuilder<S> {
         self
     }
 
+    /// Numbers the ops of this node in a series of their own. A node restored from a backup needs
+    /// a new random one, since its peers may hold later ops than the backup; 0 is the first.
+    pub fn with_author_series(mut self, series: u32) -> Self {
+        self.config.author_series = series;
+        self
+    }
+
     #[cfg(feature = "database")]
     /// Open or create the database of `kind` in the folder `path`, with every commit synced.
     pub fn with_database_path(

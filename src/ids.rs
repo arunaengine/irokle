@@ -114,9 +114,26 @@ id_type!(ActorId);
 id_type!(PeerId);
 id_type!(EvictionKey);
 
+/// The actor of a peer that was never restored from a backup, which is its series 0.
 pub fn actor_id_for(topic_id: TopicId, peer_id: PeerId) -> ActorId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(topic_id.as_ref());
     hasher.update(peer_id.as_ref());
     ActorId::from_bytes(*hasher.finalize().as_bytes())
+}
+
+impl ActorId {
+    /// The same peer's actor in another of its series, each of which numbers its ops from one. A
+    /// peer that lost its last ops goes on in a new series, so it never gives a number twice.
+    pub fn in_series(mut self, series: u32) -> Self {
+        for (byte, part) in self.0[28..].iter_mut().zip(series.to_be_bytes()) {
+            *byte ^= part;
+        }
+        self
+    }
+
+    /// Whether this is the actor of `peer_id` in `topic_id`, in any of its series.
+    pub fn belongs_to(&self, topic_id: TopicId, peer_id: PeerId) -> bool {
+        self.0[..28] == actor_id_for(topic_id, peer_id).0[..28]
+    }
 }

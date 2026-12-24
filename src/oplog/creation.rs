@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::storage::{AdmissionEffects, OpMeta, TopicState};
 use crate::{
     ActorId, Error, EventEnvelope, Op, OpBody, OpId, Result, Signer, TopicControl, TopicGenesis,
-    TopicId, TopicPayload, actor_id_for,
+    TopicId, TopicPayload,
 };
 
 use crate::oplog::admission::{
@@ -198,7 +198,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
         effects: Option<ReceiveEffects<'_>>,
     ) -> Result<AdmittedBatch> {
         let author = signer.peer_id();
-        let actor_id = actor_id_for(*topic_id, author);
+        let actor_id = events[chain[0]].actor_id;
         let state = self
             .storage
             .topic_state(topic_id)?
@@ -577,7 +577,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
     /// `state`.
     fn validate_next(&self, op: &Op, state: Option<&TopicState>, tip: Tip) -> Result<()> {
         let body = &op.signed.body;
-        if body.actor_id != actor_id_for(body.topic_id, body.author) {
+        if !body.actor_id.belongs_to(body.topic_id, body.author) {
             return Err(Error::ActorAuthorMismatch);
         }
         if let TopicPayload::Genesis(genesis) = &body.payload

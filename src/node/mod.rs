@@ -79,6 +79,8 @@ pub struct NodeConfig {
     pub signer: Ed25519Signer,
     pub default_write_concern: WriteConcern,
     pub peer_whitelist: Option<BTreeSet<PeerId>>,
+    /// See [`IrokleBuilder::with_author_series`].
+    pub author_series: u32,
 }
 
 impl Default for NodeConfig {
@@ -87,6 +89,7 @@ impl Default for NodeConfig {
             signer: Ed25519Signer::generate(),
             default_write_concern: WriteConcern::Local,
             peer_whitelist: Some(BTreeSet::new()),
+            author_series: 0,
         }
     }
 }
@@ -135,7 +138,8 @@ impl<S: Storage> Irokle<S> {
     pub fn with_storage(storage: S, config: NodeConfig) -> Result<Self> {
         let oplog = Oplog::with_storage(storage);
         oplog.reconcile_pending_ops()?;
-        let sync = SyncEngine::new(oplog.clone(), config.signer.peer_id());
+        let sync = SyncEngine::new(oplog.clone(), config.signer.peer_id())
+            .with_series(config.author_series);
         let node = Self {
             oplog,
             sync,
@@ -212,11 +216,21 @@ impl<S: Storage> Irokle<S> {
         self.config.signer.peer_id()
     }
 
+    /// See [`IrokleBuilder::with_author_series`].
+    pub fn author_series(&self) -> u32 {
+        self.config.author_series
+    }
+
+    /// The actor of the ops this node creates in `topic_id`.
+    pub fn own_actor(&self, topic_id: TopicId) -> ActorId {
+        actor_id_for(topic_id, self.peer_id()).in_series(self.config.author_series)
+    }
+
     pub fn create_topic<E: Event>(&self, mut config: TopicConfig) -> Result<Topic<E, S>> {
         self.validate_concern(&self.config.default_write_concern)?;
         config.initial_peers.insert(self.peer_id());
         let topic_id = self.next_topic_id::<E>()?;
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         let genesis = TopicGenesis {
             event_type_id: E::TYPE_ID.to_owned(),
             initial_peers: config.initial_peers,
@@ -254,7 +268,7 @@ impl<S: Storage> Irokle<S> {
         self.validate_concern(&self.config.default_write_concern)?;
         config.initial_peers.insert(self.peer_id());
         let topic_id = self.next_topic_id::<E>()?;
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         let genesis = TopicGenesis {
             event_type_id: E::TYPE_ID.to_owned(),
             initial_peers: config.initial_peers,
@@ -328,7 +342,7 @@ impl<S: Storage> Irokle<S> {
         if !state.members.contains(&self.peer_id()) {
             return Err(Error::NotTopicMember);
         }
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         Ok(Topic::new(self.clone(), topic_id, actor_id))
     }
 
@@ -350,7 +364,7 @@ impl<S: Storage> Irokle<S> {
         if !state.members.contains(&self.peer_id()) {
             return Err(Error::NotTopicMember);
         }
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         self.publish_control(
             topic_id,
             actor_id,

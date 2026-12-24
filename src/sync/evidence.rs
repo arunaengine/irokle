@@ -241,7 +241,7 @@ impl<S: Storage> SyncEngine<S> {
         // Only our own actor is locally bounded: we author all of its ops, so
         // no peer can hold more. Other actors reach a peer through a third
         // member before they reach us, so their entries stay unchecked.
-        let local_actor = actor_id_for(ack.topic_id, self.peer_id);
+        let local_actor = actor_id_for(ack.topic_id, self.peer_id).in_series(self.series);
         let local_seq = view.clock.get(&local_actor);
         let claimed_seq = ack.clock.get(&local_actor);
         if claimed_seq > local_seq {

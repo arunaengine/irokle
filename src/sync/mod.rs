@@ -102,6 +102,8 @@ pub struct PlannedPage {
 pub struct SyncEngine<S> {
     oplog: Oplog<S>,
     peer_id: PeerId,
+    /// The series of this peer that numbers its new ops.
+    series: u32,
     /// Active actors of one page plan; tests scale it down.
     page_actors: usize,
     /// Wants and hints a request may carry; tests scale it down.
@@ -127,6 +129,7 @@ impl<S: Storage> SyncEngine<S> {
         Self {
             oplog,
             peer_id,
+            series: 0,
             page_actors: MAX_PAGE_ACTORS,
             request_items: MAX_REQUEST_ITEMS,
             page_visits: MAX_PAGE_VISITS,
@@ -136,6 +139,11 @@ impl<S: Storage> SyncEngine<S> {
             ))),
             work: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_series(mut self, series: u32) -> Self {
+        self.series = series;
+        self
     }
 
     fn continuations(&self) -> MutexGuard<'_, Continuations> {

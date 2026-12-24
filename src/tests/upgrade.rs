@@ -394,6 +394,7 @@ fn reopen_keeps_progress() {
             signer: local.clone(),
             default_write_concern: WriteConcern::Local,
             peer_whitelist: None,
+            author_series: 0,
         };
         Irokle::with_storage(DatabaseStorage::open(&path).unwrap(), config).unwrap()
     };

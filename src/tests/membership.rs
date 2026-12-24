@@ -436,3 +436,19 @@ fn concurrent_reads_bounded() {
         (HISTORY + ROUNDS + 2) as u64
     );
 }
+
+/// A peer may number its ops in any of its series, but never in one of another peer.
+#[test]
+fn series_keep_owner() {
+    let (alice, bob) = (node(112).peer_id(), node(113).peer_id());
+    let topic = TopicId::hash(b"series");
+    let first = actor_id_for(topic, alice);
+    assert_eq!(first.in_series(0), first);
+    for series in [1, 0x0100_0000, u32::MAX] {
+        let actor = first.in_series(series);
+        assert_ne!(actor, first);
+        assert!(actor.belongs_to(topic, alice));
+        assert!(!actor.belongs_to(topic, bob));
+        assert!(!actor.belongs_to(TopicId::hash(b"other"), alice));
+    }
+}

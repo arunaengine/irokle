@@ -43,6 +43,7 @@ async fn bob_over<S: Storage>(storage: S, known: &[Op]) -> net::IrohNet<S> {
         signer: signer(BOB),
         default_write_concern: WriteConcern::Local,
         peer_whitelist: None,
+        author_series: 0,
     };
     let node = Irokle::with_storage(storage, config).unwrap();
     net::IrohNet::new(endpoint, node).unwrap()
@@ -514,6 +515,7 @@ async fn answers_admit_together() {
             signer: signer(ALICE),
             default_write_concern: WriteConcern::Local,
             peer_whitelist: None,
+            author_series: 0,
         },
     )
     .unwrap();
