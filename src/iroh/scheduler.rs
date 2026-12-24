@@ -69,6 +69,8 @@ pub(super) struct ResyncScheduler {
     /// Attempts started and not yet recorded or released. A completion counts
     /// only while its attempt is live, so a repeat counts nothing however old.
     pub(super) live: Arc<Mutex<BTreeSet<(ResyncTargetKey, AttemptId)>>>,
+    /// Peers reached again after selection passed them over; the resync loop rechecks them.
+    returned: Arc<Mutex<BTreeSet<PeerId>>>,
 }
 
 /// Live manual attempts one sync owns; dropping it ends those not recorded.
@@ -94,6 +96,16 @@ impl Drop for LiveAttempts {
 }
 
 impl ResyncScheduler {
+    pub(super) fn note_returned(&self, peer_id: PeerId) {
+        let mut returned = self.returned.lock().expect("returned peers lock poisoned");
+        returned.insert(peer_id);
+        self.notify.notify_one();
+    }
+
+    pub(super) fn take_returned(&self) -> BTreeSet<PeerId> {
+        std::mem::take(&mut *self.returned.lock().expect("returned peers lock poisoned"))
+    }
+
     /// Registers `attempt` as live for every target of `keys`.
     pub(super) fn begin_attempts(
         &self,
