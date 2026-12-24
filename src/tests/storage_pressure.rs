@@ -200,6 +200,9 @@ fn foreign_rows_uncounted() {
         }
         others.flush().unwrap();
         let foreign = others.disk_bytes();
+        // Rows in the log or in memory still move and need room then. A reopened database has none.
+        drop((db, others));
+        let db = place.database();
         let free = 64 * 1024 * 1024 + 3 * 1024 * 1024;
         let policy = StoragePressure::default().with_probe(move |_| Ok(free));
         let open = |prefix: &str, policy: StoragePressure| {
@@ -217,10 +220,7 @@ fn foreign_rows_uncounted() {
             created.map(|_| storage.topic_state(&topic).unwrap().unwrap())
         };
         let shared = open("sync/", policy.clone());
-        db.trim_journal().unwrap();
-        if db.journal_bytes().unwrap() < 1024 * 1024 {
-            create(&shared, b"own rows").unwrap();
-        }
+        create(&shared, b"own rows").unwrap();
         let upkeep = policy.clone().with_upkeep(|| Ok(4 * 1024 * 1024));
         let strict = open("sync/", upkeep);
         let refused = create(&strict, b"named room");
