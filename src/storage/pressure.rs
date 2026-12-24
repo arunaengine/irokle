@@ -314,6 +314,10 @@ impl Drop for Reservation {
 }
 
 /// The database transaction behind a [`Transaction`]: its own, or one the caller commits.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a box would cost every own transaction an allocation"
+)]
 enum Handle<'a> {
     Own(WriteTransaction),
     Lent(&'a mut WriteTransaction),
