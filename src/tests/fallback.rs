@@ -208,3 +208,79 @@ async fn fanout_three_small() {
 async fn fanout_three_large() {
     assert_fallback(3, 200).await;
 }
+
+/// What is written while a peer is passed over creates no work for it. Reached again over another
+/// topic, it gets that write too, without a sweep, a new publish or a restart of the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returned_peer_served() {
+    let lookup = Lookup::new();
+    let keys = [(); 3].map(|_| iroh::SecretKey::generate());
+    let [alice_peer, down, up_peer] = keys
+        .each_ref()
+        .map(|key| Ed25519Signer::from_iroh_secret_key(key).peer_id());
+    let up = member(&lookup, &keys[2], alice_peer).await;
+    let runtime = net::IrohRuntimeConfig {
+        connect_timeout: Duration::from_secs(2),
+        sync_io_timeout: Duration::from_secs(20),
+        resync_interval: Duration::from_millis(50),
+        resync_initial_backoff: Duration::from_millis(100),
+        resync_max_backoff: Duration::from_millis(400),
+        full_sweep_interval: Duration::ZERO,
+        ..net::IrohRuntimeConfig::default()
+    };
+    let alice = Irokle::builder()
+        .with_iroh_runtime_config(runtime)
+        .with_net(bind(&lookup, &keys[0]).await)
+        .without_auto_accept()
+        .build()
+        .unwrap();
+    // One of the two peers takes each topic; without failures it is the one that is down.
+    let write = || {
+        let drawn = (0..200).find_map(|_| {
+            let topic = alice
+                .create_topic::<Note>(TopicConfig {
+                    initial_peers: [down, up_peer].into(),
+                    replication_policy: ReplicationPolicy::all().with_max_sync_peers(1),
+                })
+                .unwrap();
+            let state = alice.storage().topic_state(&topic.id()).unwrap().unwrap();
+            (node::select_sync_peers(topic.id(), alice_peer, &state) == [down]).then_some(topic)
+        });
+        let topic = drawn.expect("no topic prefers the down peer");
+        let text = "written meanwhile".into();
+        topic.publish(Note { text }).unwrap();
+        topic.id()
+    };
+    let owed = |topic_id| alice.storage().has_sync_obligations(&down, &topic_id);
+    let queued = write();
+    assert!(owed(queued).unwrap());
+    wait_until("the down peer was never passed over", || {
+        alice.peer_health().failures(&down) >= node::PEER_FAILURE_LIMIT
+    })
+    .await;
+    // Now and then selection probes a peer that is passed over, which leaves work for it.
+    let mut missed = queued;
+    wait_until("every write left work for the down peer", || {
+        missed = write();
+        !owed(missed).unwrap()
+    })
+    .await;
+    wait_until("the other peer never got the write", || {
+        holds(&up, &alice, missed)
+    })
+    .await;
+
+    let returned = member(&lookup, &keys[1], alice_peer).await;
+    wait_until("the returned peer never got its queued topic", || {
+        holds(&returned, &alice, queued)
+    })
+    .await;
+    wait_until(
+        "the returned peer misses what was written meanwhile",
+        || holds(&returned, &alice, missed),
+    )
+    .await;
+    for node in [alice, up, returned] {
+        node.shutdown_iroh().await;
+    }
+}

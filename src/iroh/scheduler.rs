@@ -67,6 +67,8 @@ pub(super) struct ResyncScheduler {
     /// Attempts started and not yet recorded or released. A completion counts
     /// only while its attempt is live, so a repeat counts nothing however old.
     pub(super) live: Arc<Mutex<BTreeSet<(ResyncTargetKey, AttemptId)>>>,
+    /// Notified when a peer is reached again, as selection may then choose others.
+    pub(super) returned: Arc<tokio::sync::Notify>,
 }
 
 /// Live manual attempts one sync owns; dropping it ends those not recorded.
