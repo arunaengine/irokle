@@ -35,7 +35,7 @@ opt-level = 3
 [dependencies]
 blake3 = "1.8.9"
 bytes = { version = "1.12.2", features = ["serde"] }
-commonstorage = { version = "0.1.0", optional = true }
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", optional = true }
 ed25519-dalek = { version = "3.0.0", features = ["serde"] }
 fs4 = { version = "1.1.1", default-features = false, optional = true }
 getrandom = "0.4.4"
@@ -43,23 +43,26 @@ iroh = { version = "1.7.0", optional = true }
 postcard = { version = "1.2.0", features = ["alloc", "use-std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 smallvec = "1.16"
-thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = [
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = [
     "macros",
     "rt",
     "rt-multi-thread",
     "sync",
     "time",
 ], optional = true }
-tracing = "0.1.44"
+tracing = "0.1.45"
 irokle-derive = { path = "irokle-derive", version = "=0.1.0" }
 
 [dev-dependencies]
-commonstorage = { version = "0.1.0", features = ["test-hooks"] }
-ctor = "1.0.14"
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = ["test-hooks"] }
+ctor = "1.0.15"
 futures = "0.3.34"
-patchbay = "0.8.0"
 tempfile = "3.27.0"
+
+# Its network tests use Linux namespaces, and the crate builds nowhere else.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+patchbay = "0.8.0"
 
 [[example]]
 name = "iroh_chat"
