@@ -2,6 +2,9 @@
 //! Public facade and re-exports for Irokle's signed topic operation log. Start with [`Irokle`].
 //! Iroh sync speaks [`sync::SYNC_PROTOCOL`]; unknown topic data is staged, see [`ReceiveOutcome`].
 
+// The proofs that the values of a database may cross threads exceed the default limit.
+#![recursion_limit = "256"]
+
 pub mod clock;
 pub mod crypto;
 pub mod error;

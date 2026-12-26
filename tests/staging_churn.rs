@@ -3,6 +3,7 @@
 //! bytes counted by its limits. Logical deletion does not return file space at once; run
 //! explicitly: `cargo test --release --features fjall --test staging_churn -- --ignored --nocapture`.
 
+#![recursion_limit = "256"]
 #![cfg(feature = "fjall")]
 
 use irokle::oplog::topological;

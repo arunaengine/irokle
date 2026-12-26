@@ -1,4 +1,5 @@
 //! Deterministic signed fixtures; only provisional activation is timed.
+#![recursion_limit = "256"]
 #![cfg(all(feature = "fjall", unix))]
 
 use irokle::oplog::Oplog;
