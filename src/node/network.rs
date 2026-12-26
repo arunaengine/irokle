@@ -2,11 +2,11 @@
 //! The node's Iroh transport: the builder's settings and the node it attaches
 //! to an endpoint.
 
-use crate::node::{Irokle, IrokleBuilder, ReceiveOutcome, WriteConcern};
+use crate::node::{Ahead, Irokle, IrokleBuilder, ReceiveOutcome, WriteConcern};
 use crate::storage::Storage;
 use crate::sync::{SyncData, SyncEngine};
 use crate::{Ed25519Signer, Error, OpId, PeerId, Result, TopicEviction, TopicId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Topics `sync_topic_now` synchronizes at once.
@@ -288,14 +288,15 @@ impl<S: Storage> Irokle<S> {
         peer: PeerId,
         data: SyncData,
         genesis: Option<OpId>,
+        ahead: &Ahead,
     ) -> Result<ReceiveOutcome> {
         let Some(genesis) = genesis else {
-            return self.receive_sync_outcome(peer, data);
+            return self.receive_after(peer, data, ahead);
         };
         let mut node = self.clone();
         node.oplog = node.oplog.bound_genesis(data.topic_id, genesis);
         node.sync = node.sync.bound_genesis(data.topic_id, genesis);
-        node.receive_sync_outcome(peer, data)
+        node.receive_after(peer, data, ahead)
     }
 
     pub(crate) fn record_fingerprint(
@@ -305,6 +306,26 @@ impl<S: Storage> Irokle<S> {
         fingerprint: [u8; 32],
     ) -> Result<bool> {
         self.sync.record_fingerprint(peer_id, topic_id, fingerprint)
+    }
+
+    pub(crate) fn record_fingerprints(
+        &self,
+        peer_id: PeerId,
+        fingerprints: BTreeMap<TopicId, [u8; 32]>,
+    ) -> BTreeMap<TopicId, Result<bool>> {
+        self.sync.record_fingerprints(peer_id, fingerprints)
+    }
+
+    pub(crate) fn settle_evidence(
+        &self,
+        acks: &[crate::sync::SyncAck],
+        proofs: Vec<crate::storage::PeerAck>,
+    ) -> (Vec<Result<()>>, Vec<Result<()>>) {
+        self.sync.settle_evidence(acks, proofs)
+    }
+
+    pub(crate) fn store_evidence(&self, evidence: Vec<crate::storage::PeerAck>) -> Vec<Result<()>> {
+        self.sync.store_evidence(evidence)
     }
 
     pub(crate) fn ensure_peer_allowed(
@@ -332,11 +353,21 @@ impl<S: Storage> Irokle<S> {
     }
 
     /// Ask the transport to recheck `topic_id`; `message` reports a failed request.
+    #[cfg(feature = "database")]
     pub(super) fn recheck_topic(&self, topic_id: TopicId, message: &'static str) {
         if let Some(net) = &self.net
             && let Err(error) = net.schedule_topic_recheck(topic_id)
         {
             tracing::warn!(%topic_id, %error, "{}", message);
+        }
+    }
+
+    /// Ask the transport to bring ops that `source` sent to the other peers of `topic_id`.
+    pub(super) fn wake_forwards(&self, source: PeerId, topic_id: TopicId) {
+        if let Some(net) = &self.net
+            && let Err(error) = net.schedule_forwards(source, topic_id)
+        {
+            tracing::warn!(%topic_id, %error, "forwarded replication wake failed");
         }
     }
 

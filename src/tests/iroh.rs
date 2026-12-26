@@ -385,6 +385,50 @@ async fn async_obligation_schedule() {
     );
 }
 
+/// The transport holds the node as it was before its network was attached. A receiver that answers
+/// with the node it is given writes with the same concern as one called by the application.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_may_reply() {
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
+        .bind()
+        .await
+        .unwrap();
+    let alice = Irokle::builder()
+        .with_iroh_secret_key(endpoint.secret_key())
+        .without_peer_whitelist()
+        .with_write_concern(WriteConcern::AsyncReplication)
+        .build()
+        .unwrap();
+    let net = Arc::new(net::IrohNet::new(endpoint, alice.clone()).unwrap());
+    let alice = (alice.with_net(net.clone())).with_receiver(|node, source, data| {
+        let topic_id = data.topic_id;
+        let outcome = node.receive_sync_outcome(source, data)?;
+        let text = "reply".into();
+        (node.open_topic::<Note>(topic_id)?).publish(Note { text })?;
+        Ok(outcome)
+    });
+    let key = iroh::SecretKey::from_bytes(&[2; 32]);
+    let bob = (Irokle::builder().with_iroh_secret_key(&key).build()).unwrap();
+    let topic = bob
+        .create_topic::<Note>(TopicConfig {
+            initial_peers: [alice.peer_id()].into(),
+            ..TopicConfig::default()
+        })
+        .unwrap()
+        .id();
+    let data = sync::SyncData {
+        topic_id: topic,
+        ops: oplog::topological(bob.storage(), &topic).unwrap(),
+    };
+    let open = sync::SyncEngine::<MemoryStorage>::open(topic, bob.peer_id(), None);
+    let messages = vec![sync::SyncMessage::Open(open), sync::SyncMessage::Data(data)];
+    net.handle_messages(key.public(), messages).unwrap();
+    assert_eq!(
+        oplog::topological(alice.storage(), &topic).unwrap().len(),
+        2
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_hides_outsider() {
     let alice_endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
@@ -1777,7 +1821,7 @@ async fn pull_fills_hole(bob_fjall: bool) {
         {
             let dir = tempfile::tempdir().unwrap();
             let bob = builder
-                .with_fjall_path(dir.path())
+                .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
                 .unwrap()
                 .with_net(bob_endpoint)
                 .build()
@@ -1809,7 +1853,7 @@ mod fjall {
             .unwrap();
         let irokle = Irokle::builder()
             .with_net(endpoint)
-            .with_fjall_path(dir.path())
+            .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
             .unwrap()
             .without_auto_accept()
             .build()
@@ -1836,7 +1880,7 @@ mod fjall {
             let alice = Irokle::builder()
                 .with_net(alice_endpoint)
                 .with_write_concern(WriteConcern::AsyncReplication)
-                .with_fjall_path(dir.path())
+                .with_database_path(commonstorage::DatabaseKind::default(), dir.path())
                 .unwrap()
                 .without_auto_accept()
                 .build()
@@ -1853,7 +1897,7 @@ mod fjall {
             (topic.id(), genesis.id)
         };
 
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let obligations = storage.sync_obligations(&bob_peer, &topic_id).unwrap();
         assert!(
             obligation_covers(&storage, &obligations, &genesis_id),
@@ -1864,7 +1908,7 @@ mod fjall {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publishes_coalesce() {
         let dir = tempfile::tempdir().unwrap();
-        assert_publishes_coalesce(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+        assert_publishes_coalesce(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

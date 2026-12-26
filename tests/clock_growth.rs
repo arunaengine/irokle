@@ -164,8 +164,8 @@ fn memory_chain_bytes() {
 #[ignore = "measures stored bytes of large chains, run explicitly"]
 fn fjall_chain_bytes() {
     let persist_mode = match std::env::var("IROKLE_BENCH_PERSIST").as_deref() {
-        Ok("buffer") => fjall::PersistMode::Buffer,
-        Ok("sync_all") | Err(std::env::VarError::NotPresent) => fjall::PersistMode::SyncAll,
+        Ok("buffer") => commonstorage::Durability::Buffer,
+        Ok("sync_all") | Err(std::env::VarError::NotPresent) => commonstorage::Durability::SyncAll,
         _ => panic!("invalid measurement persist mode"),
     };
     fn directory_bytes(path: &std::path::Path) -> u64 {
@@ -187,24 +187,27 @@ fn fjall_chain_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
         let log = admit(
-            irokle::FjallStorage::open_with_persist_mode(dir.path(), persist_mode).unwrap(),
+            irokle::DatabaseStorage::open_durability(dir.path(), persist_mode).unwrap(),
             &ops,
         );
         let admit_ms = started.elapsed().as_millis();
         let entries = clock_entries(&log, &topic_id);
         drop(log);
         // Reopening trims the preallocated journal to its content.
-        drop(irokle::FjallStorage::open(dir.path()).unwrap());
+        drop(irokle::DatabaseStorage::open(dir.path()).unwrap());
         let stored = directory_bytes(dir.path());
-        let db = fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
+        let db = commonstorage::Database::open(
+            commonstorage::DatabaseKind::default(),
+            dir.path(),
+            commonstorage::OpenOptions::new(),
+        )
+        .unwrap();
         let records = db
-            .keyspace("records", fjall::KeyspaceCreateOptions::default)
+            .keyspace("records", commonstorage::KeyspaceOptions::default())
             .unwrap();
-        let tx = db.read_tx();
+        let tx = db.snapshot();
         let value_bytes = |prefix: &[u8], len: usize| -> usize {
-            fjall::Readable::prefix(&tx, &records, prefix)
+            commonstorage::Readable::prefix(&tx, &records, prefix)
                 .map(|item| item.into_inner().unwrap())
                 .filter(|(key, _)| key.len() == len)
                 .map(|(_, value)| value.len())

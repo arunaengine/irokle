@@ -2,6 +2,9 @@
 //! Public facade and re-exports for Irokle's signed topic operation log. Start with [`Irokle`].
 //! Iroh sync speaks [`sync::SYNC_PROTOCOL`]; unknown topic data is staged, see [`ReceiveOutcome`].
 
+// The proofs that the values of a database may cross threads exceed the default limit.
+#![recursion_limit = "256"]
+
 pub mod clock;
 pub mod crypto;
 pub mod error;
@@ -24,19 +27,21 @@ extern crate self as irokle;
 pub use clock::ActorClock;
 pub use crypto::{Ed25519Signer, Signer, canonical_bytes, verify};
 pub use error::{Error, Result};
-pub use event::{Event, EventEnvelope};
+pub use event::{Event, EventEnvelope, MAX_EVENT_BYTES, PayloadBatch};
 pub use ids::{ActorId, EvictionKey, IdParseError, OpId, PeerId, TopicId, actor_id_for};
 pub use irokle_derive::Event;
 pub use node::{
     Irokle, IrokleBuilder, NodeConfig, PublishOptions, RawTopic, ReceiveOutcome, Topic,
     WriteConcern,
 };
+#[cfg(feature = "database")]
+pub use node::{PublishedChange, ReceivedData, StagedChange};
 pub use op::{Op, OpBody, SignedOp};
-pub use oplog::{Admitted, EvictedOp, TopicEviction};
+pub use oplog::{Admitted, BoundEvent, EvictedOp, TopicEviction};
 #[doc(hidden)]
 pub use serde as __serde;
-#[cfg(feature = "fjall")]
-pub use storage::FjallStorage;
+#[cfg(feature = "database")]
+pub use storage::DatabaseStorage;
 pub use storage::{
     AttemptOutcome, CounterSnapshot, MemoryStorage, Storage, SyncPeerState, SyncPeerStatus,
 };

@@ -1,12 +1,17 @@
-//! Shared reservations before Fjall allocates transaction buffers or writes records.
+//! Shared reservations before the database allocates transaction buffers or writes records.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::{Error, Result};
+use commonstorage::{ByteView, Database, ErrorKind, Keyspace, Readable, Rows, WriteTransaction};
+
+use crate::storage::database::cache::{Kept, Marks, TopicCache, TopicRows, Touched};
+use crate::storage::database::statuses::{CarriedStatuses, Removed, StatusBook};
+use crate::{ActorId, Error, PeerId, Result, TopicId};
 
 type Probe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+type Measure = dyn Fn() -> Result<u64> + Send + Sync;
 
 /// The records a storage reservation covers. Recovery has a separate allowance.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -16,6 +21,8 @@ pub enum StorageDomain {
     ClockNodes,
     Activation,
     Recovery,
+    /// Rows that a caller writes in the same transaction.
+    Caller,
 }
 
 /// Admission of transaction buffers and filesystem growth, shared by database facades.
@@ -26,6 +33,7 @@ pub struct StoragePressure {
     pub buffer_bytes: u64,
     pub recovery_buffer_bytes: u64,
     probe: Arc<Probe>,
+    upkeep: Option<Arc<Measure>>,
 }
 
 impl Default for StoragePressure {
@@ -35,18 +43,32 @@ impl Default for StoragePressure {
             recovery_free_bytes: 1024 * 1024,
             buffer_bytes: 512 * 1024 * 1024,
             recovery_buffer_bytes: 128 * 1024 * 1024,
-            probe: Arc::new(|path| fs4::available_space(path)),
+            // A database in memory has no path and fills no filesystem.
+            probe: Arc::new(|path| match path.as_os_str().is_empty() {
+                true => Ok(u64::MAX),
+                false => fs4::available_space(path),
+            }),
+            upkeep: None,
         }
     }
 }
 
 impl StoragePressure {
-    /// The caller supplies current available space for its filesystem allocation.
+    /// The caller supplies current available space for its filesystem allocation. The path is
+    /// the database folder, empty for a database in memory.
     pub fn with_probe(
         mut self,
         probe: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
     ) -> Self {
         self.probe = Arc::new(probe);
+        self
+    }
+
+    /// The caller supplies how much free space the upkeep of its database may need at once, which
+    /// ordinary writes leave free. Otherwise that is the size of a database that only this store
+    /// uses, or of the store's own rows in one that it shares.
+    pub fn with_upkeep(mut self, upkeep: impl Fn() -> Result<u64> + Send + Sync + 'static) -> Self {
+        self.upkeep = Some(Arc::new(upkeep));
         self
     }
 }
@@ -78,20 +100,23 @@ pub(super) struct Pressure {
 }
 
 impl Pressure {
-    pub(super) fn shared(path: PathBuf) -> Result<Arc<Self>> {
-        type Registry = Mutex<BTreeMap<PathBuf, Weak<Pressure>>>;
+    pub(super) fn shared(database: &Database) -> Result<Arc<Self>> {
+        type Registry = Mutex<BTreeMap<u64, Weak<Pressure>>>;
         static REGISTRY: OnceLock<Registry> = OnceLock::new();
-        let path = path.canonicalize().map_err(Error::StorageProbe)?;
+        let path = match database.path() {
+            Some(path) => path.canonicalize().map_err(Error::StorageProbe)?,
+            None => PathBuf::new(),
+        };
         let mut registry = REGISTRY
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| Error::Storage("storage reservation registry poisoned".into()))?;
         registry.retain(|_, value| value.strong_count() > 0);
-        if let Some(shared) = registry.get(&path).and_then(Weak::upgrade) {
+        if let Some(shared) = registry.get(&database.id()).and_then(Weak::upgrade) {
             return Ok(shared);
         }
         let shared = Arc::new(Self {
-            path: path.clone(),
+            path,
             state: Mutex::new(State {
                 policy: StoragePressure::default(),
                 usage: StorageUsage::default(),
@@ -99,7 +124,7 @@ impl Pressure {
                 spent: 0,
             }),
         });
-        registry.insert(path, Arc::downgrade(&shared));
+        registry.insert(database.id(), Arc::downgrade(&shared));
         Ok(shared)
     }
 
@@ -134,6 +159,16 @@ impl Pressure {
             .requires_reopen = true;
     }
 
+    /// Names a failed commit or sync: an unknown outcome or a refusal needs a reopen, and the
+    /// store takes no write until then.
+    pub(super) fn failed_write(&self, error: commonstorage::Error) -> Error {
+        if error.is_unapplied() && error.kind() != ErrorKind::Refused {
+            return Error::Database(error);
+        }
+        self.uncertain();
+        Error::ReopenRequired(error)
+    }
+
     pub(super) fn begin(
         self: &Arc<Self>,
         recovery: bool,
@@ -145,11 +180,18 @@ impl Pressure {
                 .lock()
                 .map_err(|_| Error::Storage("storage reservations poisoned".into()))?;
             if state.usage.requires_reopen {
-                return Err(Error::ReopenRequired(fjall::Error::Poisoned));
+                return Err(Error::ReopenRequired(commonstorage::Error::new(
+                    ErrorKind::Refused,
+                    "an earlier commit or sync failed",
+                )));
             }
             (state.policy.clone(), state.spent)
         };
         let (disk, buffered) = sample()?;
+        let disk = match &policy.upkeep {
+            Some(upkeep) => upkeep()?,
+            None => disk,
+        };
         let available = (policy.probe)(&self.path).map_err(Error::StorageProbe)?;
         let margin = if recovery {
             policy.recovery_free_bytes
@@ -249,10 +291,6 @@ impl Reservation {
     pub(super) fn committed(&mut self) {
         self.committed = true;
     }
-
-    pub(super) fn uncertain(&self) {
-        self.owner.uncertain();
-    }
 }
 
 impl Drop for Reservation {
@@ -275,18 +313,188 @@ impl Drop for Reservation {
     }
 }
 
-pub(super) struct Transaction {
-    inner: fjall::OptimisticWriteTx,
-    reservation: Reservation,
-    domain: Option<StorageDomain>,
+/// The database transaction behind a [`Transaction`]: its own, or one the caller commits.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a box would cost every own transaction an allocation"
+)]
+enum Handle<'a> {
+    Own(WriteTransaction),
+    Lent(&'a mut WriteTransaction),
 }
 
-impl Transaction {
-    pub(super) fn new(inner: fjall::OptimisticWriteTx, reservation: Reservation) -> Self {
+impl std::ops::Deref for Handle<'_> {
+    type Target = WriteTransaction;
+
+    fn deref(&self) -> &WriteTransaction {
+        match self {
+            Self::Own(inner) => inner,
+            Self::Lent(inner) => inner,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Handle<'_> {
+    fn deref_mut(&mut self) -> &mut WriteTransaction {
+        match self {
+            Self::Own(inner) => inner,
+            Self::Lent(inner) => inner,
+        }
+    }
+}
+
+pub(crate) struct Transaction<'a> {
+    inner: Handle<'a>,
+    reservation: Reservation,
+    domain: Option<StorageDomain>,
+    /// Holds rows of the main store that this transaction may change.
+    cache: Option<Arc<TopicCache>>,
+    touched: Touched,
+    kept: Kept,
+    statuses: Option<Arc<StatusBook>>,
+    /// Peer statuses this transaction stores for the book, and those it removes.
+    carried: Option<CarriedStatuses>,
+    removed: Vec<Removed>,
+    empty: bool,
+}
+
+impl<'a> Transaction<'a> {
+    pub(super) fn new(
+        inner: WriteTransaction,
+        reservation: Reservation,
+        cache: Option<Arc<TopicCache>>,
+    ) -> Self {
+        Self::with_handle(Handle::Own(inner), reservation, cache)
+    }
+
+    /// Writes into `inner`, which its owner commits.
+    pub(super) fn lent(
+        inner: &'a mut WriteTransaction,
+        reservation: Reservation,
+        cache: Option<Arc<TopicCache>>,
+    ) -> Self {
+        Self::with_handle(Handle::Lent(inner), reservation, cache)
+    }
+
+    fn with_handle(
+        inner: Handle<'a>,
+        reservation: Reservation,
+        cache: Option<Arc<TopicCache>>,
+    ) -> Self {
         Self {
             inner,
             reservation,
             domain: None,
+            cache,
+            touched: Touched::default(),
+            kept: Kept::default(),
+            statuses: None,
+            carried: None,
+            removed: Vec::new(),
+            empty: true,
+        }
+    }
+
+    /// Lets this transaction store and remove the statuses of `book`.
+    pub(super) fn with_statuses(mut self, book: Option<Arc<StatusBook>>) -> Self {
+        self.statuses = book;
+        self
+    }
+
+    /// Whether nothing was written so far.
+    pub(super) fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub(super) fn removed_statuses(&self) -> &[Removed] {
+        &self.removed
+    }
+
+    pub(super) fn carries_statuses(&self) -> bool {
+        self.carried.is_some()
+    }
+
+    pub(super) fn carry_statuses(&mut self, statuses: CarriedStatuses) {
+        self.carried = Some(statuses);
+    }
+
+    /// Whether somebody else commits it. Then it reads every row it decides on itself.
+    pub(super) fn is_lent(&self) -> bool {
+        matches!(self.inner, Handle::Lent(_))
+    }
+
+    /// The cache, if `records` is the keyspace it holds rows of.
+    fn cached(&self, records: &Keyspace) -> Option<&Arc<TopicCache>> {
+        (self.cache.as_ref()).filter(|cache| cache.name() == records.name())
+    }
+
+    /// Notes a write of `key`, which voids what this transaction kept of the row before.
+    fn note(&mut self, records: &Keyspace, key: &[u8]) {
+        self.empty = false;
+        if self.cached(records).is_none() {
+            return;
+        }
+        // Only a reset writes the epoch of a topic, and it removes all of the topic's statuses.
+        if key.len() == 2 + TopicId::LEN && key.starts_with(b"ep") {
+            self.removed.extend(topic_at(key).map(|id| (id, None)));
+        }
+        let mut touched = Touched::default();
+        touched.note(key);
+        for (topic_id, heads) in touched.rows {
+            self.kept.rows.remove(&topic_id);
+            *self.touched.rows.entry(topic_id).or_default() |= heads;
+        }
+        self.touched.waits.extend(touched.waits);
+        if touched.pool {
+            self.touched.pool = true;
+            self.kept.pool = None;
+        }
+    }
+
+    /// Notes that the status under `key`, if it is one, is removed.
+    fn note_status(&mut self, records: &Keyspace, key: &[u8]) {
+        if self.cached(records).is_some()
+            && key.len() == 2 + TopicId::LEN + PeerId::LEN
+            && key.starts_with(b"ss")
+            && let Some(topic_id) = topic_at(key)
+            && let Some(peer_id) = key.last_chunk::<32>()
+        {
+            let peer_id = PeerId::from_bytes(*peer_id);
+            self.removed.push((topic_id, Some(peer_id)));
+        }
+    }
+
+    /// Notes that a buffered op of `topic_id` waits for other dependencies than before.
+    pub(super) fn touch_waits(&mut self, records: &Keyspace, topic_id: &TopicId) {
+        if self.cached(records).is_some() {
+            self.touched.waits.insert(*topic_id);
+        }
+    }
+
+    /// Rows of `topic_id` that this transaction wrote and kept, or `None` with whether it wrote
+    /// any of them.
+    pub(super) fn own_rows(&self, topic_id: &TopicId) -> (Option<Arc<TopicRows>>, bool) {
+        let written = self.touched.rows.contains_key(topic_id);
+        (self.kept.rows.get(topic_id).cloned(), written)
+    }
+
+    /// Notes the epoch, actor and sequence of an op this transaction appends to `topic_id`. Once
+    /// the store holds that position, the outcome is known, also if nobody tells it.
+    pub(super) fn note_append(&mut self, topic_id: TopicId, end: (u64, ActorId, u64)) {
+        self.touched.ends.insert(topic_id, end);
+    }
+
+    /// Keeps `rows` as what this transaction leaves of `topic_id`, all of it written by now.
+    pub(super) fn keep_rows(&mut self, topic_id: TopicId, rows: TopicRows) {
+        if self.touched.rows.contains_key(&topic_id) {
+            self.kept.rows.insert(topic_id, Arc::new(rows));
+        }
+    }
+
+    /// Keeps the number of all buffered ops that this transaction has just written.
+    pub(super) fn keep_pool(&mut self, records: &Keyspace, ops: u64) {
+        if self.cached(records).is_some() {
+            self.kept.pool = Some(ops);
         }
     }
 
@@ -312,13 +520,14 @@ impl Transaction {
 
     pub(super) fn put<T: serde::Serialize>(
         &mut self,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
         value: &T,
     ) -> Result<()> {
         let key = key.as_ref();
         let size = postcard::experimental::serialized_size(value)?;
         self.charge(key, size)?;
+        self.note(records, key);
         self.inner
             .insert(records, key, postcard::to_allocvec(value)?);
         Ok(())
@@ -326,81 +535,173 @@ impl Transaction {
 
     pub(super) fn insert(
         &mut self,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
-        value: impl AsRef<[u8]> + Into<fjall::Slice>,
+        value: impl AsRef<[u8]> + Into<ByteView>,
     ) -> Result<()> {
         self.charge(key.as_ref(), value.as_ref().len())?;
+        self.note(records, key.as_ref());
         self.inner.insert(records, key.as_ref(), value.into());
         Ok(())
     }
 
-    pub(super) fn remove(
-        &mut self,
-        records: &fjall::OptimisticTxKeyspace,
-        key: impl AsRef<[u8]>,
-    ) -> Result<()> {
+    pub(super) fn remove(&mut self, records: &Keyspace, key: impl AsRef<[u8]>) -> Result<()> {
         self.charge(key.as_ref(), 0)?;
+        self.note(records, key.as_ref());
+        self.note_status(records, key.as_ref());
         self.inner.remove(records, key.as_ref());
         Ok(())
     }
 
-    pub(super) fn commit(mut self) -> Result<std::result::Result<(), fjall::Conflict>> {
-        match self.inner.commit() {
-            Ok(result) => {
-                if result.is_ok() {
-                    self.reservation.committed();
-                }
-                Ok(result)
+    /// Ends the writing. From here on nobody takes older rows for current ones, until the
+    /// commit's outcome is told to the returned rows.
+    fn stage(self) -> (Handle<'a>, StagedRows) {
+        let marks = self.cache.as_ref().map(|cache| cache.begin(self.touched));
+        if let Some(book) = &self.statuses {
+            book.begin_removal(&self.removed);
+        }
+        let rows = StagedRows {
+            reservation: self.reservation,
+            marks,
+            kept: self.kept,
+            statuses: self.statuses,
+            carried: self.carried,
+            removed: self.removed,
+        };
+        (self.inner, rows)
+    }
+
+    /// [`Self::stage`] of a transaction that its owner commits.
+    pub(super) fn hand_back(self) -> StagedRows {
+        self.stage().1
+    }
+
+    /// Makes the commit of a lent transaction fail if it holds only a part of the rows.
+    pub(super) fn spoil(mut self, records: &Keyspace) {
+        if !self.empty {
+            self.inner.insert(records, b"".as_slice(), b"".as_slice());
+        }
+    }
+
+    /// True once committed, false after a conflict.
+    pub(super) fn commit(self) -> Result<bool> {
+        let (Handle::Own(inner), rows) = self.stage() else {
+            return Err(Error::Storage(
+                "a lent transaction has its own owner".into(),
+            ));
+        };
+        match inner.commit() {
+            Ok(()) => {
+                rows.publish();
+                Ok(true)
             }
             Err(error) => {
-                self.reservation.uncertain();
-                Err(Error::ReopenRequired(error))
+                let owner = Arc::clone(&rows.reservation.owner);
+                // After an unknown outcome the rows drop as they are, and nothing holds them.
+                if error.is_unapplied() {
+                    rows.refuse();
+                }
+                match error.is_conflict() {
+                    true => Ok(false),
+                    false => Err(owner.failed_write(error)),
+                }
             }
         }
     }
 }
 
-impl fjall::Readable for Transaction {
+/// What follows the commit of a transaction: rows for the caches and the end of its reservation.
+/// Dropped without an outcome, the caches hold nothing of its rows until the database shows one.
+pub(crate) struct StagedRows {
+    reservation: Reservation,
+    marks: Option<Marks>,
+    kept: Kept,
+    statuses: Option<Arc<StatusBook>>,
+    carried: Option<CarriedStatuses>,
+    removed: Vec<Removed>,
+}
+
+impl StagedRows {
+    /// The transaction was committed.
+    pub(crate) fn publish(mut self) {
+        self.reservation.committed();
+        if let Some(book) = self.statuses.take() {
+            book.end_removal(&self.removed, true);
+        }
+        if let Some(carried) = self.carried.take() {
+            carried.stored();
+        }
+        if let Some(marks) = self.marks.take() {
+            marks.applied(std::mem::take(&mut self.kept));
+        }
+    }
+
+    /// The transaction certainly changed nothing and is gone.
+    pub(crate) fn refuse(mut self) {
+        if let Some(book) = self.statuses.take() {
+            book.end_removal(&self.removed, false);
+        }
+        if let Some(marks) = self.marks.take() {
+            marks.refused();
+        }
+    }
+
+    /// Charges `bytes` that the caller writes in the same transaction to the same budget.
+    pub(crate) fn charge(&mut self, bytes: u64) -> Result<()> {
+        self.reservation.grow(StorageDomain::Caller, bytes)
+    }
+}
+
+impl Drop for StagedRows {
+    fn drop(&mut self) {
+        // Counts of removed statuses are gone if it was committed, and only counts if not.
+        if let Some(book) = self.statuses.take() {
+            book.end_removal(&self.removed, true);
+        }
+    }
+}
+
+/// The topic in a key of a two-letter prefix and a topic id.
+fn topic_at(key: &[u8]) -> Option<TopicId> {
+    let bytes = key.get(2..2 + TopicId::LEN)?;
+    Some(TopicId::from_bytes(bytes.try_into().ok()?))
+}
+
+impl Readable for Transaction<'_> {
     fn get<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<Option<fjall::Slice>> {
+    ) -> commonstorage::Result<Option<ByteView>> {
         self.inner.get(space, key)
+    }
+    fn get_many<K: AsRef<[u8]>>(
+        &self,
+        space: impl AsRef<Keyspace>,
+        keys: &[K],
+    ) -> commonstorage::Result<Vec<Option<ByteView>>> {
+        self.inner.get_many(space, keys)
     }
     fn contains_key<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<bool> {
+    ) -> commonstorage::Result<bool> {
         self.inner.contains_key(space, key)
-    }
-    fn first_key_value(&self, space: impl AsRef<fjall::Keyspace>) -> Option<fjall::Guard> {
-        self.inner.first_key_value(space)
-    }
-    fn last_key_value(&self, space: impl AsRef<fjall::Keyspace>) -> Option<fjall::Guard> {
-        self.inner.last_key_value(space)
     }
     fn size_of<K: AsRef<[u8]>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         key: K,
-    ) -> fjall::Result<Option<u32>> {
+    ) -> commonstorage::Result<Option<u32>> {
         self.inner.size_of(space, key)
-    }
-    fn iter(&self, space: impl AsRef<fjall::Keyspace>) -> fjall::Iter {
-        self.inner.iter(space)
     }
     fn range<K: AsRef<[u8]>, R: std::ops::RangeBounds<K>>(
         &self,
-        space: impl AsRef<fjall::Keyspace>,
+        space: impl AsRef<Keyspace>,
         range: R,
-    ) -> fjall::Iter {
+    ) -> Rows {
         self.inner.range(space, range)
-    }
-    fn prefix<K: AsRef<[u8]>>(&self, space: impl AsRef<fjall::Keyspace>, prefix: K) -> fjall::Iter {
-        self.inner.prefix(space, prefix)
     }
 }
 

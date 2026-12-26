@@ -151,7 +151,7 @@ impl StorageCounters {
             .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     pub(crate) fn count_attempt(&self) {
         self.transaction_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -376,12 +376,14 @@ pub(crate) fn check_pending_quota(
 /// Reject an entry whose dependency is incomplete in the transaction that writes it.
 /// `stored_dep` must apply [`crate::storage::Storage::dep_resolvable`] inside that transaction,
 /// so admission, retries, and genesis reset never commit dangling DAG edges.
-pub(crate) fn ensure_deps_resolvable(
-    entries: &[(Op, OpMeta)],
+pub(crate) fn ensure_deps_resolvable<'a>(
+    entries: impl Iterator<Item = &'a OpMeta> + Clone,
     mut stored_dep: impl FnMut(&OpId) -> Result<bool>,
 ) -> Result<()> {
-    let batch = entries.iter().map(|(op, _)| op.id).collect::<BTreeSet<_>>();
-    for (_, meta) in entries {
+    let batch = (entries.clone())
+        .map(|meta| meta.id)
+        .collect::<BTreeSet<_>>();
+    for meta in entries {
         for dep in &meta.deps {
             if !batch.contains(dep) && !stored_dep(dep)? {
                 return Err(crate::Error::MissingDependency(*dep));

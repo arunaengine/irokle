@@ -915,22 +915,22 @@ mod fjall {
     #[test]
     fn rejects_foreign() {
         let dir = tempfile::tempdir().unwrap();
-        assert_rejects_foreign(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_rejects_foreign(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn skips_unrelated() {
         let dir = tempfile::tempdir().unwrap();
         assert_skips_unrelated(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
-            crate::storage::FjallStorage::counters,
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::counters,
         );
     }
 
     #[test]
     fn rejection_sticks() {
         let dir = tempfile::tempdir().unwrap();
-        assert_rejection_sticks(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_rejection_sticks(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
@@ -938,11 +938,11 @@ mod fjall {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
         assert_exact_accounting(
-            crate::storage::FjallStorage::open(&path).unwrap(),
-            crate::storage::FjallStorage::pending_usage,
+            crate::storage::DatabaseStorage::open(&path).unwrap(),
+            crate::storage::DatabaseStorage::pending_usage,
             move |storage| {
                 drop(storage);
-                crate::storage::FjallStorage::open(&path).unwrap()
+                crate::storage::DatabaseStorage::open(&path).unwrap()
             },
         );
     }
@@ -953,22 +953,22 @@ mod fjall {
     #[ignore = "about two minutes of synced commits, run explicitly"]
     fn drains_complete() {
         let dir = tempfile::tempdir().unwrap();
-        assert_drains_complete(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_drains_complete(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn pending_expires() {
         let dir = tempfile::tempdir().unwrap();
-        assert_pending_expires(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_pending_expires(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn retained_drain() {
         let dir = tempfile::tempdir().unwrap();
         assert_retained_drain(
-            crate::storage::FjallStorage::open_with_persist_mode(
+            crate::storage::DatabaseStorage::open_durability(
                 dir.path(),
-                ::fjall::PersistMode::Buffer,
+                commonstorage::Durability::Buffer,
             )
             .unwrap(),
         );

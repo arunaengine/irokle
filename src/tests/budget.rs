@@ -68,7 +68,7 @@ async fn cancelled_frame_charged() {
         .unwrap();
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(op.id), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(topic_id), Arc::clone(&gate));
     let messages = vec![
         SyncMessage::Open(alice.sync_open(topic_id)),
         SyncMessage::Data(SyncData {
@@ -430,7 +430,7 @@ async fn full_budgets_shutdown() {
         .unwrap();
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(op.id), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(topic_id), Arc::clone(&gate));
     let bob_addr = ready_addr(bob_net.endpoint()).await;
     let messages = vec![
         SyncMessage::Open(alice.sync_open(topic_id)),
@@ -508,12 +508,12 @@ async fn full_budgets_shutdown() {
 #[cfg(feature = "fjall")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturated_activation_reopen() {
-    use crate::storage::{FjallStorage, Hook};
+    use crate::storage::{DatabaseStorage, Hook};
 
     let lookup = Lookup::new();
     let (alice, net) = client(&lookup, StreamLimits::default()).await;
     let dir = tempfile::tempdir().unwrap();
-    let storage = FjallStorage::open(dir.path()).unwrap();
+    let storage = DatabaseStorage::open(dir.path()).unwrap();
     let limits = StreamLimits::default();
     let (bob, bob_net) = server(storage.clone(), &lookup, alice.peer_id(), limits).await;
     let topic = alice
@@ -591,7 +591,7 @@ async fn saturated_activation_reopen() {
     assert_eq!(bob.storage().list_op_ids(&topic_id).unwrap(), expected);
 
     drop((bob, bob_net, storage));
-    let reopened = FjallStorage::open(dir.path()).unwrap();
+    let reopened = DatabaseStorage::open(dir.path()).unwrap();
     assert!(reopened.topic_state(&topic_id).unwrap().is_some());
     assert_eq!(reopened.list_op_ids(&topic_id).unwrap(), expected);
     assert!(reopened.provisional_topics().unwrap().is_empty());

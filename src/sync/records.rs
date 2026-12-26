@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn fjall_decoding_sliced() {
         let directory = tempfile::tempdir().unwrap();
-        decode_slices(crate::FjallStorage::open(directory.path()).unwrap());
+        decode_slices(crate::DatabaseStorage::open(directory.path()).unwrap());
     }
 
     #[test]

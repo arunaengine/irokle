@@ -98,7 +98,7 @@ fn memory_slices_resume() {
 #[test]
 fn fjall_slices_resume() {
     let dir = tempfile::tempdir().unwrap();
-    assert_slices_resume(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    assert_slices_resume(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// A slice that sent nothing and cannot keep its plan fails its request
@@ -472,7 +472,7 @@ mod sessions {
     async fn graph_beside_control() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            StaleReadStorage::new(crate::storage::FjallStorage::open(dir.path()).unwrap());
+            StaleReadStorage::new(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
         let source = reverse_chain(storage.clone(), 40);
         let key = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]);
         let bind = |seed: u8| {

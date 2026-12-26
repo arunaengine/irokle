@@ -1,21 +1,21 @@
 //! Node-backed provisional clocks across activation, clearing and migration.
 
-use crate::storage::{AdmissionEffects, FjallStorage, Hook};
+use crate::storage::{AdmissionEffects, DatabaseStorage, Hook};
 use crate::tests::ownership::fjall::{assert_hidden, staged};
 use crate::tests::pages::Source;
 use crate::tests::progress::reverse_chain;
 use crate::tests::support::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(super) fn clock_nodes(db: &fjall::OptimisticTxDatabase, space: &str, topic: TopicId) -> usize {
+pub(super) fn clock_nodes(db: &commonstorage::Database, space: &str, topic: TopicId) -> usize {
     let records = db
-        .keyspace(space, fjall::KeyspaceCreateOptions::default)
+        .keyspace(space, commonstorage::KeyspaceOptions::default())
         .unwrap();
     let prefix = [b"cn".as_slice(), topic.as_ref()].concat();
-    fjall::Readable::prefix(&db.read_tx(), &records, prefix).count()
+    commonstorage::Readable::prefix(&db.snapshot(), &records, prefix).count()
 }
 
-pub(super) fn assert_clocks(source: &Source<MemoryStorage>, store: &FjallStorage, ops: &[Op]) {
+pub(super) fn assert_clocks(source: &Source<MemoryStorage>, store: &DatabaseStorage, ops: &[Op]) {
     assert_eq!(
         store.topic_view(&source.topic_id, None).unwrap(),
         source
@@ -50,10 +50,8 @@ fn staged_clock_boundaries() {
         let source = reverse_chain(MemoryStorage::new(), entries);
         let ops = oplog::topological(source.log.storage(), &source.topic_id).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let db = fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
-        let storage = FjallStorage::from_database(db.clone()).unwrap();
+        let db = open_database(dir.path());
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
         let (provisional, state) = staged(
             &storage,
             source.genesis.signed.body.author,
@@ -81,7 +79,7 @@ fn staged_clock_boundaries() {
         ));
         assert_eq!(clock.len(), entries, "a retained clock remains readable");
         drop((view, storage, db));
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         assert_clocks(&source, &storage, &ops);
     }
 }
@@ -102,17 +100,15 @@ fn staged_nodes_recover() {
         let (point, nth) = steps[index];
         let dir = tempfile::tempdir().unwrap();
         let state = {
-            let db = fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
-            let storage = FjallStorage::from_database(db.clone()).unwrap();
+            let db = open_database(dir.path());
+            let storage = DatabaseStorage::from_database(db.clone()).unwrap();
             let (provisional, state) = staged(&storage, ops[0].signed.body.author, topic, &ops);
             assert!(clock_nodes(&db, "bootstrap-0", topic) > 4096);
             if index == 0 {
                 let records = db
-                    .keyspace("bootstrap-0", fjall::KeyspaceCreateOptions::default)
+                    .keyspace("bootstrap-0", commonstorage::KeyspaceOptions::default())
                     .unwrap();
-                let records = fjall::Readable::iter(&db.read_tx(), &records).count();
+                let records = commonstorage::Readable::iter(&db.snapshot(), &records).count();
                 for chunk in 0..=records / 4096 {
                     steps.extend([(Hook::CopyChunk, chunk), (Hook::DeleteChunk, chunk)]);
                 }
@@ -129,7 +125,7 @@ fn staged_nodes_recover() {
             assert!(result.is_err(), "{point:?} {nth} was not reached");
             state
         };
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         if storage.topic_state(&topic).unwrap().is_none() {
             assert_hidden(&storage, topic, actor, &ops);
             let provisional = storage.provisional_topics().unwrap().pop().unwrap();
@@ -145,9 +141,7 @@ fn staged_nodes_recover() {
             .open_provisional(other.reader, other.topic_id, other.genesis.id, 2_000)
             .unwrap();
         drop(storage);
-        let db = fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
+        let db = open_database(dir.path());
         assert_eq!(clock_nodes(&db, "bootstrap-0", topic), 0);
         assert!(clock_nodes(&db, "records", topic) > 4096);
         index += 1;
@@ -163,37 +157,33 @@ fn legacy_clocks_migrate() {
     let ops = oplog::topological(source.log.storage(), &topic).unwrap();
     let original = tempfile::tempdir().unwrap();
     {
-        let db = fjall::OptimisticTxDatabase::builder(original.path())
-            .open()
-            .unwrap();
-        let storage = FjallStorage::from_database(db.clone()).unwrap();
+        let db = open_database(original.path());
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
         oplog::Oplog::with_storage(storage)
             .receive_ops(ops.clone())
             .unwrap();
         let records = db
-            .keyspace("records", fjall::KeyspaceCreateOptions::default)
+            .keyspace("records", commonstorage::KeyspaceOptions::default())
             .unwrap();
-        let mut tx = db.write_tx().unwrap();
+        let mut tx = db.transaction().unwrap();
         crate::storage::write_legacy_metas(&mut tx, &records).unwrap();
         tx.insert(&records, b"sv", postcard::to_allocvec(&1_u32).unwrap());
-        tx.commit().unwrap().unwrap();
-        db.persist(fjall::PersistMode::SyncAll).unwrap();
+        tx.commit().unwrap();
+        db.sync(commonstorage::Durability::SyncAll).unwrap();
     }
     let mut completed = false;
     for steps in 0..8 {
         let dir = tempfile::tempdir().unwrap();
         crate::tests::upgrade::copy_dir(original.path(), dir.path());
-        FjallStorage::open_interrupted(dir.path(), steps).unwrap();
+        DatabaseStorage::open_interrupted(dir.path(), steps).unwrap();
         let pending = {
-            let db = fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = open_database(dir.path());
             let records = db
-                .keyspace("records", fjall::KeyspaceCreateOptions::default)
+                .keyspace("records", commonstorage::KeyspaceOptions::default())
                 .unwrap();
-            fjall::Readable::contains_key(&db.read_tx(), &records, b"sm").unwrap()
+            commonstorage::Readable::contains_key(&db.snapshot(), &records, b"sm").unwrap()
         };
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         assert!(!storage.migrating().unwrap());
         assert_clocks(&source, &storage, &ops);
         if !pending {
@@ -215,22 +205,20 @@ fn damaged_nodes_refused() {
     for missing in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         {
-            let storage = FjallStorage::open(dir.path()).unwrap();
+            let storage = DatabaseStorage::open(dir.path()).unwrap();
             staged(&storage, ops[0].signed.body.author, topic, &ops);
         }
         {
-            let db = fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = open_database(dir.path());
             let slot = db
-                .keyspace("bootstrap-0", fjall::KeyspaceCreateOptions::default)
+                .keyspace("bootstrap-0", commonstorage::KeyspaceOptions::default())
                 .unwrap();
             let prefix = [b"cn".as_slice(), topic.as_ref()].concat();
-            let keys = fjall::Readable::prefix(&db.read_tx(), &slot, prefix)
+            let keys = commonstorage::Readable::prefix(&db.snapshot(), &slot, prefix)
                 .map(|item| item.key().unwrap().to_vec())
                 .collect::<Vec<_>>();
             assert!(!keys.is_empty());
-            let mut tx = db.write_tx().unwrap();
+            let mut tx = db.transaction().unwrap();
             for key in keys {
                 if missing {
                     tx.remove(&slot, key);
@@ -238,10 +226,10 @@ fn damaged_nodes_refused() {
                     tx.insert(&slot, key, vec![0]);
                 }
             }
-            tx.commit().unwrap().unwrap();
-            db.persist(fjall::PersistMode::SyncAll).unwrap();
+            tx.commit().unwrap();
+            db.sync(commonstorage::Durability::SyncAll).unwrap();
         }
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let provisional = storage.provisional_topics().unwrap().pop().unwrap();
         let view = storage.provisional_store(&provisional).unwrap().unwrap();
         assert!(view.get_meta(&ops.last().unwrap().id).is_err());
@@ -264,10 +252,8 @@ fn cached_nodes_rechecked() {
     let topic = source.topic_id;
     let ops = oplog::topological(source.log.storage(), &topic).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .open()
-        .unwrap();
-    let storage = FjallStorage::from_database(db.clone()).unwrap();
+    let db = open_database(dir.path());
+    let storage = DatabaseStorage::from_database(db.clone()).unwrap();
     let (provisional, state) = staged(&storage, ops[0].signed.body.author, topic, &ops);
     let view = storage.provisional_store(&provisional).unwrap().unwrap();
     let held = view
@@ -276,12 +262,12 @@ fn cached_nodes_rechecked() {
         .unwrap()
         .observed_clock;
     let slot = db
-        .keyspace("bootstrap-0", fjall::KeyspaceCreateOptions::default)
+        .keyspace("bootstrap-0", commonstorage::KeyspaceOptions::default())
         .unwrap();
     let key = [b"cn".as_slice(), topic.as_ref(), &held.root_hash().unwrap()].concat();
-    let mut tx = db.write_tx().unwrap();
+    let mut tx = db.transaction().unwrap();
     tx.remove(&slot, key);
-    tx.commit().unwrap().unwrap();
+    tx.commit().unwrap();
     let result = storage.activate_provisional(&provisional, &state, AdmissionEffects::default());
     assert!(
         result.is_err(),

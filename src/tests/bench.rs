@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::oplog::Oplog;
+use crate::oplog::{BoundEvent, Oplog};
 use crate::storage::{
-    AdmissionEffects, AdmittedBatch, FjallStorage, OpMeta, PeerAck, SnapshotRead, SyncObligation,
-    SyncStatusUpdate, TopicState, TopicView,
+    AdmissionEffects, AdmittedBatch, DatabaseStorage, OpMeta, PeerAck, SnapshotRead,
+    SyncObligation, SyncStatusUpdate, TopicState, TopicView,
 };
 use crate::sync::{PageBudget, SyncData, SyncEngine};
 use crate::tests::support::*;
@@ -16,10 +16,10 @@ use crate::{EvictionKey, SyncPeerStatus, TopicEviction, TopicInfo};
 
 const REPS: usize = 3;
 
-pub(super) fn persist_mode() -> fjall::PersistMode {
+pub(super) fn persist_mode() -> commonstorage::Durability {
     match std::env::var("IROKLE_BENCH_PERSIST").as_deref() {
-        Ok("buffer") => fjall::PersistMode::Buffer,
-        Ok("sync_all") | Err(std::env::VarError::NotPresent) => fjall::PersistMode::SyncAll,
+        Ok("buffer") => commonstorage::Durability::Buffer,
+        Ok("sync_all") | Err(std::env::VarError::NotPresent) => commonstorage::Durability::SyncAll,
         _ => panic!("invalid measurement persist mode"),
     }
 }
@@ -108,8 +108,12 @@ impl<S: Storage + PayloadReads> Storage for Counting<S> {
         add(&self.reads.walks, ids.len());
         Ok(ids)
     }
+    fn shares_syncs(&self) -> bool {
+        self.inner.shares_syncs()
+    }
     forward! {
         put_admitted_batch(batch: AdmittedBatch) -> ();
+        put_admitted_batches(batches: Vec<AdmittedBatch>) -> ();
         dep_resolvable(id: &OpId) -> bool;
         heads(topic: &TopicId) -> BTreeSet<OpId>;
         actor_tip(topic: &TopicId, actor: &ActorId) -> Option<(u64, OpId)>;
@@ -202,7 +206,7 @@ impl PayloadReads for MemoryStorage {
     }
 }
 
-impl PayloadReads for FjallStorage {
+impl PayloadReads for DatabaseStorage {
     fn read_counts(&self) -> [u64; 3] {
         let counts = self.counters();
         [counts.op_reads, counts.meta_reads, counts.index_reads]
@@ -246,7 +250,7 @@ impl Interval {
         #[cfg(unix)]
         let profile = std::env::var_os("IROKLE_BENCH_PROFILE").and_then(|path| {
             use std::io::{Read, Write};
-            let backend = if std::any::type_name::<S>().contains("FjallStorage") {
+            let backend = if std::any::type_name::<S>().contains("DatabaseStorage") {
                 "fjall"
             } else {
                 "memory"
@@ -328,7 +332,7 @@ fn report(name: &str, params: &str, samples: Vec<Sample>) {
 fn each_backend<F, G>(name: &str, params: &str, memory: F, fjall: G)
 where
     F: Fn(Counting<MemoryStorage>) -> Sample,
-    G: Fn(Counting<FjallStorage>) -> Sample,
+    G: Fn(Counting<DatabaseStorage>) -> Sample,
 {
     let samples = (0..REPS)
         .map(|_| memory(Counting::new(MemoryStorage::new())))
@@ -338,7 +342,7 @@ where
         .map(|_| {
             let dir = tempfile::tempdir().unwrap();
             fjall(Counting::new(
-                FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+                DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
             ))
         })
         .collect();
@@ -461,6 +465,138 @@ fn offline_publish() {
         let params = format!("ops={len} peers=3");
         each_backend("publish", &params, |s| publish(s, len), |s| publish(s, len));
     }
+}
+
+/// `topics` new topics of `owner`, and `len` events bound to them in turn.
+fn bound_events<S: Storage>(
+    log: &Oplog<S>,
+    owner: &Ed25519Signer,
+    topics: usize,
+    len: usize,
+) -> Vec<BoundEvent> {
+    let bound = (0..topics)
+        .map(|index| {
+            let topic = TopicId::hash(format!("bench-bound-{index}"));
+            let actor = actor_id_for(topic, owner.peer_id());
+            let genesis = TopicGenesis::new(Note::TYPE_ID, []);
+            let genesis = log
+                .create_topic_genesis(topic, actor, genesis, owner)
+                .unwrap();
+            (topic, actor, genesis.id)
+        })
+        .collect::<Vec<_>>();
+    (0..len)
+        .map(|index| {
+            let TopicPayload::Event(event) = note(index) else {
+                unreachable!()
+            };
+            let (topic_id, actor_id, genesis) = bound[index % topics];
+            BoundEvent {
+                topic_id,
+                actor_id,
+                event,
+                genesis,
+            }
+        })
+        .collect()
+}
+
+fn append_bound<S: Storage>(log: &Oplog<S>, owner: &Ed25519Signer, event: BoundEvent) {
+    let (topic, actor) = (event.topic_id, event.actor_id);
+    log.create_event_on(topic, actor, event.event, owner, event.genesis)
+        .unwrap();
+}
+
+/// 512 events on 64 topics, one by one or through one joint call.
+fn publish_topics<S: Storage + PayloadReads>(storage: Counting<S>, joint: bool) -> Sample {
+    let owner = signer(14);
+    let log = Oplog::with_storage(storage.clone());
+    let events = bound_events(&log, &owner, 64, 512);
+    let attempts = storage.inner.transaction_attempts();
+    let started = Instant::now();
+    if joint {
+        log.create_events(&events, &owner).unwrap();
+    } else {
+        for event in events {
+            append_bound(&log, &owner, event);
+        }
+    }
+    let ms = millis(started);
+    let attempts = storage.inner.transaction_attempts() - attempts;
+    Sample {
+        ms,
+        counters: vec![("tx_attempts", attempts)],
+    }
+}
+
+/// 16 threads that each publish 32 events to a topic of their own at the same time.
+fn publish_threads<S: Storage + PayloadReads>(storage: Counting<S>) -> Sample {
+    let owner = signer(15);
+    let log = Oplog::with_storage(storage.clone());
+    let mut events = bound_events(&log, &owner, 16, 512);
+    events.sort_by_key(|event| event.topic_id);
+    let attempts = storage.inner.transaction_attempts();
+    let start = Barrier::new(17);
+    let started = thread::scope(|scope| {
+        for own in events.chunks(32) {
+            let (log, owner, start) = (&log, &owner, &start);
+            scope.spawn(move || {
+                start.wait();
+                for event in own {
+                    append_bound(log, owner, event.clone());
+                }
+            });
+        }
+        start.wait();
+        Instant::now()
+    });
+    let ms = millis(started);
+    let attempts = storage.inner.transaction_attempts() - attempts;
+    Sample {
+        ms,
+        counters: vec![("tx_attempts", attempts)],
+    }
+}
+
+#[test]
+#[ignore = "measurement, run explicitly"]
+fn topics_publish() {
+    let mut modes = vec![commonstorage::Durability::Buffer, persist_mode()];
+    modes.dedup();
+    for (kind, mode) in built_kinds()
+        .into_iter()
+        .flat_map(|kind| modes.iter().map(move |mode| (kind, *mode)))
+    {
+        // Both ways take turns, so a busy machine slows them alike.
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..9 {
+            for (joint, samples) in [false, true].into_iter().zip(&mut samples) {
+                let folder = tempfile::tempdir().unwrap();
+                let db = commonstorage::Database::open(kind, folder.path(), Default::default());
+                let storage = DatabaseStorage::from_database_durability(db.unwrap(), mode);
+                samples.push(publish_topics(Counting::new(storage.unwrap()), joint));
+            }
+        }
+        for (joint, samples) in [false, true].into_iter().zip(samples) {
+            let params = format!("ops=512 topics=64 joint={joint}");
+            report(
+                "publish_topics",
+                &format!("database={kind} durability={mode:?} {params}"),
+                samples,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "measurement, run explicitly"]
+fn threads_publish() {
+    each_backend(
+        "publish_threads",
+        "ops=512 threads=16",
+        publish_threads,
+        publish_threads,
+    );
 }
 
 /// A received backlog in pages of 256 while two other selected peers exist.
@@ -681,7 +817,7 @@ fn steady_catch_up() {
     report("steady_page", &format!("backend=memory {params}"), samples);
     let dir = tempfile::tempdir().unwrap();
     let samples = steady_page(Counting::new(
-        FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+        DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
     ));
     report("steady_page", &format!("backend=fjall {params}"), samples);
 }
@@ -749,7 +885,7 @@ fn membership_projection() {
     report("projection_warm", &format!("backend=memory {params}"), warm);
     let dir = tempfile::tempdir().unwrap();
     let (cold, warm) = projection(Counting::new(
-        FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+        DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
     ));
     report("projection_cold", &format!("backend=fjall {params}"), cold);
     report("projection_warm", &format!("backend=fjall {params}"), warm);
@@ -931,7 +1067,7 @@ fn staged_history() {
             let dir = tempfile::tempdir().unwrap();
             staged_fragments(
                 Counting::new(
-                    FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap(),
+                    DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap(),
                 ),
                 len,
             )
@@ -1059,7 +1195,7 @@ fn bounded_page<S: Storage + PayloadReads>(
     } else {
         "wide_dependencies"
     };
-    let backend = if std::any::type_name::<S>().contains("FjallStorage") {
+    let backend = if std::any::type_name::<S>().contains("DatabaseStorage") {
         "fjall"
     } else {
         "memory"
@@ -1223,7 +1359,7 @@ fn bounded_backends(repair: bool, informed: bool) {
         .map(|rep| {
             let directory = tempfile::tempdir().unwrap();
             let storage =
-                FjallStorage::open_with_persist_mode(directory.path(), persist_mode()).unwrap();
+                DatabaseStorage::open_durability(directory.path(), persist_mode()).unwrap();
             bounded_page(Counting::new(storage), repair, informed, rep)
         })
         .collect();
@@ -1320,7 +1456,7 @@ fn integrity_costs() {
     let fjall = (0..REPS)
         .map(|_| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = FjallStorage::open_with_persist_mode(dir.path(), persist_mode()).unwrap();
+            let storage = DatabaseStorage::open_durability(dir.path(), persist_mode()).unwrap();
             integrity_round(Counting::new(storage))
         })
         .collect();

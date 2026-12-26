@@ -23,6 +23,7 @@ fn config(signer: Ed25519Signer) -> NodeConfig {
         signer,
         default_write_concern: WriteConcern::Local,
         peer_whitelist: None,
+        author_series: 0,
     }
 }
 
@@ -65,7 +66,7 @@ fn served_ids(replies: &[SyncMessage], topic_id: TopicId) -> BTreeSet<OpId> {
 async fn races_beside_topic() {
     let lookup = iroh::address_lookup::memory::MemoryLookup::new();
     let dir = tempfile::tempdir().unwrap();
-    let storage = StaleReadStorage::new(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    let storage = StaleReadStorage::new(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     let alice_endpoint = endpoint(&lookup).await;
     let alice_signer = Ed25519Signer::from_iroh_secret_key(alice_endpoint.secret_key());
     let alice = Irokle::with_storage(storage.clone(), config(alice_signer)).unwrap();

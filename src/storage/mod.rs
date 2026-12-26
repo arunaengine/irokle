@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Storage trait plus in-memory and Fjall-backed persistence implementations.
+//! Storage trait plus in-memory and database-backed persistence implementations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,6 +174,28 @@ pub trait Storage: Clone + Send + Sync + 'static {
     /// metadata, and clearing sync state of members the batch removes. A lost optimistic
     /// commit returns [`crate::Error::AdmissionConflict`]; the caller owns the retry budget.
     fn put_admitted_batch(&self, batch: AdmittedBatch) -> Result<()>;
+    /// Admit every batch as [`Storage::put_admitted_batch`] would, in one transaction or none.
+    /// Each batch is of another topic. A store without such a transaction takes one batch and
+    /// refuses more before it writes anything.
+    fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        let mut batches = batches.into_iter();
+        match (batches.next(), batches.next()) {
+            (None, _) => Ok(()),
+            (Some(batch), None) => self.put_admitted_batch(batch),
+            _ => Err(crate::Error::Storage(
+                "backend lacks joint topic admission".into(),
+            )),
+        }
+    }
+    /// Whether each commit waits for a disk sync, so admitting topics together saves time.
+    fn shares_syncs(&self) -> bool {
+        false
+    }
+    /// Whether [`Self::put_admitted_batches`] takes many topics, so that the data of a stream costs
+    /// one commit instead of one per topic.
+    fn joins_topics(&self) -> bool {
+        self.shares_syncs()
+    }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>>;
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>>;
     /// Compact position fields from one read context.
@@ -286,9 +308,9 @@ pub trait Storage: Clone + Send + Sync + 'static {
         expected_genesis: Option<OpId>,
     ) -> Result<()>;
     fn all_sync_obligations(&self) -> Result<Vec<SyncObligation>>;
-    /// Atomically persist `ack` and clear the obligations it satisfies, returning how many, in one
-    /// durable write conditioned on the topic's current incarnation and membership; otherwise
-    /// [`crate::Error::StaleIncarnation`] or [`crate::Error::NotTopicMember`].
+    /// Atomically store `ack` and clear the obligations it satisfies, returning how many, if the
+    /// topic's current incarnation and membership allow it; otherwise `StaleIncarnation` or
+    /// `NotTopicMember`. A power loss may undo it as a whole, since the peer proves it again.
     fn apply_peer_ack(&self, ack: PeerAck) -> Result<usize>;
     /// Apply acks in order as [`Storage::apply_peer_ack`] would, one result per ack, so one
     /// uncertifiable ack neither commits nor discards the rest. Backend failures use the outer
@@ -322,6 +344,18 @@ pub trait Storage: Clone + Send + Sync + 'static {
         update: &SyncStatusUpdate,
     ) -> Result<SyncPeerStatus>;
     fn sync_statuses(&self, topic_id: &TopicId) -> Result<Vec<SyncPeerStatus>>;
+    /// Stores the statuses that a backend still holds in memory. It may keep the newest there for
+    /// a short time, since they only report attempts and a crash loses no owed or proven work.
+    fn save_statuses(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Drops rows that a backend holds in memory, so that the next reads find what changed
+    /// outside Irokle.
+    fn forget_rows(&self) {}
+    /// Whether held statuses have waited long enough for a commit of their own.
+    fn statuses_due(&self) -> bool {
+        false
+    }
     /// How many obligation records each peer holds for `topic_id`. Reports read
     /// this instead of every stored obligation; a record count is a count of
     /// outstanding targets, not of missing operations.
@@ -447,17 +481,19 @@ pub(super) use record::{
 mod memory;
 pub use memory::{MemoryDomain, MemoryLimits, MemoryStorage, MemoryUsage};
 
-#[cfg(feature = "fjall")]
-mod fjall;
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
+mod database;
+#[cfg(feature = "database")]
 mod pressure;
-#[cfg(feature = "fjall")]
-pub use fjall::FjallStorage;
-#[cfg(all(test, feature = "fjall"))]
-pub(crate) use fjall::Hook;
-#[cfg(all(test, feature = "fjall"))]
-pub(crate) use fjall::write_legacy_metas;
-#[cfg(feature = "fjall")]
+#[cfg(feature = "database")]
+pub use database::DatabaseStorage;
+#[cfg(all(test, feature = "database"))]
+pub(crate) use database::Hook;
+#[cfg(feature = "database")]
+pub(crate) use database::StagedRows;
+#[cfg(all(test, feature = "database"))]
+pub(crate) use database::write_legacy_metas;
+#[cfg(feature = "database")]
 pub use pressure::{StorageDomain, StoragePressure, StorageUsage};
 
 pub(crate) fn topic_fingerprint_for(

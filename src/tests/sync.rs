@@ -2116,7 +2116,7 @@ mod fjall {
         for (seed, damage) in [(111, Damage::Meta), (113, Damage::Op), (115, Damage::Both)] {
             let dir = tempfile::tempdir().unwrap();
             assert_repairs_hole(
-                crate_storage::FjallStorage::open(dir.path()).unwrap(),
+                crate_storage::DatabaseStorage::open(dir.path()).unwrap(),
                 seed,
                 damage,
             );
@@ -2126,13 +2126,13 @@ mod fjall {
     #[test]
     fn resolved_targets() {
         let dir = tempfile::tempdir().unwrap();
-        assert_resolved_targets(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        assert_resolved_targets(crate_storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn forwards_coalesce() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
         let counters = storage.clone();
         assert_forwards_coalesce(storage, move || counters.counters());
     }
@@ -2140,7 +2140,7 @@ mod fjall {
     #[test]
     fn outcome_states() {
         let dir = tempfile::tempdir().unwrap();
-        assert_outcome_states(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_outcome_states(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }
 
@@ -2214,4 +2214,56 @@ fn refuses_long_type() {
         Err(Error::InvalidGenesis)
     ));
     assert!(log.storage().topic_state(&topic_id).unwrap().is_none());
+}
+
+/// A node restored from a backup goes on in a new series: its peer takes the new op, gives back
+/// the lost one, and both end with the same history.
+#[test]
+fn restored_series_converges() {
+    let owner = |author_series| {
+        Irokle::new(NodeConfig {
+            signer: Ed25519Signer::from_bytes(&[114; 32]),
+            author_series,
+            ..NodeConfig::default()
+        })
+        .unwrap()
+    };
+    let (first, restored, peer) = (owner(0), owner(7), node(115));
+    let topic = first
+        .create_topic::<Note>(TopicConfig {
+            initial_peers: [peer.peer_id()].into(),
+            ..TopicConfig::default()
+        })
+        .unwrap();
+    let publish = |from: &Irokle, text: &str| {
+        let topic = from.open_topic::<Note>(topic.id()).unwrap();
+        topic.publish(Note { text: text.into() }).unwrap();
+    };
+    let pass = |from: &Irokle, to: &Irokle| {
+        let summary = to.sync_summary(topic.id()).unwrap();
+        let data = from.plan_sync_data(to.peer_id(), &summary).unwrap();
+        let ack = to.receive_sync_data_from(from.peer_id(), data).unwrap().0;
+        from.apply_sync_ack(&ack).unwrap();
+    };
+    publish(&first, "kept");
+    pass(&first, &peer);
+    // What the backup holds.
+    pass(&peer, &restored);
+    publish(&first, "lost");
+    pass(&first, &peer);
+
+    publish(&restored, "new");
+    pass(&restored, &peer);
+    pass(&peer, &restored);
+    let history = |from: &Irokle| {
+        let topic = from.open_topic::<Note>(topic.id()).unwrap();
+        let events = topic.history(history::HistoryOrder::OldestFirst).unwrap();
+        let texts = events.into_iter().map(|record| record.event.text);
+        texts.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        history(&peer),
+        ["kept", "lost", "new"].map(String::from).into()
+    );
+    assert_eq!(history(&restored), history(&peer));
 }

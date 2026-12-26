@@ -131,17 +131,12 @@ impl<S: Storage> PlanStore<S> {
                 engine
             }
         };
-        let guard = match engine.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(crate::Error::SyncCapacity("topic planner is busy".into()));
-            }
-            Err(std::sync::TryLockError::Poisoned(error)) => {
-                let mut guard = error.into_inner();
-                *guard = template.session_plan();
-                guard
-            }
-        };
+        // Another stream of the peer may ask for the same topic; it plans one page at a time.
+        let guard = engine.lock().unwrap_or_else(|error| {
+            let mut guard = error.into_inner();
+            *guard = template.session_plan();
+            guard
+        });
         let _running = RunningPlan {
             store: self,
             key,
@@ -376,6 +371,34 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(store.len(), 0);
         assert_eq!(template.page_work().kept_bytes, 0);
+    }
+
+    /// Two streams of a peer that ask for one topic at once are both served, one after the other.
+    #[test]
+    fn streams_share_planner() {
+        let signer = Ed25519Signer::from_bytes(&[218; 32]);
+        let template = crate::sync::SyncEngine::new(oplog::Oplog::new(), signer.peer_id());
+        let store = PlanStore::default();
+        let key = (peer(1), TopicId::hash(b"streams-share-planner"));
+        let served = std::thread::scope(|scope| {
+            store
+                .with_plan(key, &template, |_| {
+                    let second = scope.spawn(|| store.with_plan(key, &template, |_| Ok(())));
+                    // The second stream holds the planner beside the store and this one.
+                    let waits = || {
+                        let stored = store.inner.lock().unwrap();
+                        Arc::strong_count(&stored.entries[&key].0) > 2
+                    };
+                    while !waits() && !second.is_finished() {
+                        std::thread::yield_now();
+                    }
+                    Ok(second)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert!(served.is_ok(), "the second stream was refused: {served:?}");
     }
 
     fn peer(n: u8) -> PeerId {

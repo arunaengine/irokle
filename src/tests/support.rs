@@ -3,6 +3,8 @@ pub(crate) use std::sync::{Arc, Barrier};
 pub(crate) use std::thread;
 
 pub(crate) use bytes::Bytes;
+#[cfg(feature = "database")]
+use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions, OpenOptions};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::{
@@ -86,17 +88,101 @@ impl Corrupt for StaleReadStorage {
     }
 }
 
-#[cfg(feature = "fjall")]
-impl Corrupt for crate::storage::FjallStorage {
+#[cfg(feature = "database")]
+impl Corrupt for crate::storage::DatabaseStorage {
     fn drop_op_record(&self, id: &OpId) {
-        crate::storage::FjallStorage::drop_op_record(self, id);
+        crate::storage::DatabaseStorage::drop_op_record(self, id);
     }
     fn drop_meta_record(&self, id: &OpId) {
-        crate::storage::FjallStorage::drop_meta_record(self, id);
+        crate::storage::DatabaseStorage::drop_meta_record(self, id);
     }
     fn orphan_op(&self, op: &Op, meta: &crate::storage::OpMeta) {
-        crate::storage::FjallStorage::orphan_op(self, op, meta);
+        crate::storage::DatabaseStorage::orphan_op(self, op, meta);
     }
+}
+
+/// Where a test keeps the database of its store. Rows in memory last as long as this value.
+#[cfg(feature = "database")]
+pub(crate) struct Place {
+    pub(crate) kind: DatabaseKind,
+    pub(crate) folder: std::path::PathBuf,
+    memory: std::sync::Mutex<Database>,
+}
+
+#[cfg(feature = "database")]
+impl Place {
+    pub(crate) fn new(kind: DatabaseKind, folder: &std::path::Path) -> Self {
+        Self {
+            kind,
+            folder: folder.to_path_buf(),
+            memory: std::sync::Mutex::new(Database::memory()),
+        }
+    }
+
+    /// Opens the database again, once the test dropped every earlier handle. Without files this
+    /// is a fresh database with the same rows.
+    pub(crate) fn database(&self) -> Database {
+        if self.kind != DatabaseKind::Memory {
+            return Database::open(self.kind, &self.folder, OpenOptions::new()).unwrap();
+        }
+        let mut memory = self.memory.lock().unwrap();
+        let fresh = Database::memory();
+        let mut batch = fresh.batch();
+        for name in memory.keyspace_names().unwrap() {
+            let rows = memory.keyspace(&name, KeyspaceOptions::default()).unwrap();
+            let copy = fresh.keyspace(&name, KeyspaceOptions::default()).unwrap();
+            for row in rows.iter() {
+                let (key, value) = row.into_inner().unwrap();
+                batch.insert(&copy, key, value);
+            }
+        }
+        batch.commit().unwrap();
+        *memory = fresh.clone();
+        fresh
+    }
+
+    pub(crate) fn store(&self) -> crate::storage::DatabaseStorage {
+        crate::storage::DatabaseStorage::from_database(self.database()).unwrap()
+    }
+}
+
+/// Runs `test` on the store over memory and over every durable database this build has.
+#[cfg(feature = "database")]
+pub(crate) fn each_database(test: impl Fn(&Place)) {
+    for kind in built_kinds() {
+        // Shown with a failure, which would not name the database otherwise.
+        println!("database {kind}");
+        let folder = tempfile::tempdir().unwrap();
+        test(&Place::new(kind, folder.path()));
+    }
+}
+
+/// Memory and every durable database this build has an adapter for.
+#[cfg(feature = "database")]
+pub(crate) fn built_kinds() -> Vec<DatabaseKind> {
+    static BUILT: std::sync::LazyLock<Vec<DatabaseKind>> = std::sync::LazyLock::new(|| {
+        let built = |kind: &&DatabaseKind| {
+            let folder = tempfile::tempdir().unwrap();
+            let opened = Database::open(**kind, folder.path(), OpenOptions::new());
+            !matches!(opened, Err(error) if error.kind() == ErrorKind::Unsupported)
+        };
+        let durable = DatabaseKind::DURABLE.iter();
+        let kinds = [DatabaseKind::Memory].iter().chain(durable);
+        kinds.filter(built).copied().collect()
+    });
+    BUILT.clone()
+}
+
+/// The database a store of the default kind keeps in `folder`.
+#[cfg(feature = "fjall")]
+pub(crate) fn open_database(folder: impl AsRef<std::path::Path>) -> Database {
+    Database::open(DatabaseKind::default(), folder, OpenOptions::new()).unwrap()
+}
+
+/// What a database answers once it refuses writes.
+#[cfg(any(feature = "fjall", all(feature = "database", feature = "iroh")))]
+pub(crate) fn refusal() -> commonstorage::Error {
+    commonstorage::Error::new(ErrorKind::Refused, "an earlier commit failed")
 }
 
 /// Meeting point a test arms inside a storage read so two calls provably
@@ -153,8 +239,12 @@ pub(crate) enum GatePoint {
     Topic(TopicId),
     Heads(TopicId),
     Meta(OpId),
+    /// A read of an actor's tip in the topic, which admission makes once per op or more.
+    Tip(TopicId),
     PeerAck(PeerId),
     Topics,
+    /// The end of a snapshot read, when others can read again.
+    Snapshot,
     /// An admission write of the topic, before it reaches the store.
     Admit(TopicId),
     /// A discard of a namespace of the topic, before it reaches the store.
@@ -327,6 +417,10 @@ pub(crate) struct StaleReadStorage<S = MemoryStorage> {
     pub(crate) conflicts: Arc<std::sync::atomic::AtomicUsize>,
     /// Ops buffered as pending so far.
     pub(crate) pending_puts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Batches of each admission write that reached the store.
+    pub(crate) admissions: Arc<std::sync::Mutex<Vec<usize>>>,
+    /// Whether the store claims that its commits wait for a disk sync.
+    pub(crate) syncs: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) sync_counts: Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>,
 }
 
@@ -350,6 +444,8 @@ impl<S: Storage> StaleReadStorage<S> {
             failed_activations: Arc::default(),
             conflicts: Arc::default(),
             pending_puts: Arc::default(),
+            admissions: Arc::default(),
+            syncs: Arc::default(),
             sync_counts: Arc::default(),
         }
     }
@@ -371,6 +467,37 @@ impl<S: Storage> StaleReadStorage<S> {
     pub(crate) fn conflict_writes(&self, count: usize) {
         self.conflicts
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The batches of each admission write since the last call.
+    pub(crate) fn take_admissions(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.admissions.lock().unwrap())
+    }
+
+    /// The gates and injected faults an admission write of `batch` meets.
+    fn admission_faults(&self, batch: &crate::storage::AdmittedBatch) -> Result<(), Error> {
+        self.gate_read(GatePoint::Admit(batch.topic_id));
+        if self.failed_writes.lock().unwrap().contains(&batch.topic_id) {
+            return Err(Error::Storage("injected admission write failure".into()));
+        }
+        let failed_ops = self.failed_ops.lock().unwrap();
+        if batch
+            .entries
+            .iter()
+            .any(|(op, _)| failed_ops.contains(&op.id))
+        {
+            return Err(Error::Storage("injected op write failure".into()));
+        }
+        drop(failed_ops);
+        let lost = self.conflicts.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        if lost.is_ok() {
+            return Err(Error::AdmissionConflict);
+        }
+        Ok(())
     }
 
     /// Drop a gate no reader took, so the test's own reads pass freely.
@@ -553,36 +680,32 @@ impl<S: Storage> Storage for StaleReadStorage<S> {
         &self,
         read: impl FnOnce(&dyn crate::storage::SnapshotRead) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        self.inner.read_snapshot(|inner| {
+        let answer = self.inner.read_snapshot(|inner| {
             read(&StaleSnapshot {
                 read: inner,
                 hooks: self,
             })
-        })
+        });
+        self.gate_read(GatePoint::Snapshot);
+        answer
     }
     fn put_admitted_batch(&self, batch: crate::storage::AdmittedBatch) -> Result<(), Error> {
-        self.gate_read(GatePoint::Admit(batch.topic_id));
-        if self.failed_writes.lock().unwrap().contains(&batch.topic_id) {
-            return Err(Error::Storage("injected admission write failure".into()));
-        }
-        let failed_ops = self.failed_ops.lock().unwrap();
-        if batch
-            .entries
-            .iter()
-            .any(|(op, _)| failed_ops.contains(&op.id))
-        {
-            return Err(Error::Storage("injected op write failure".into()));
-        }
-        drop(failed_ops);
-        let lost = self.conflicts.try_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |left| left.checked_sub(1),
-        );
-        if lost.is_ok() {
-            return Err(Error::AdmissionConflict);
-        }
+        self.admission_faults(&batch)?;
+        self.admissions.lock().unwrap().push(1);
         self.inner.put_admitted_batch(batch)
+    }
+    fn put_admitted_batches(
+        &self,
+        batches: Vec<crate::storage::AdmittedBatch>,
+    ) -> Result<(), Error> {
+        for batch in &batches {
+            self.admission_faults(batch)?;
+        }
+        self.admissions.lock().unwrap().push(batches.len());
+        self.inner.put_admitted_batches(batches)
+    }
+    fn shares_syncs(&self) -> bool {
+        self.syncs.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>, Error> {
         if let Some(hidden) = self.op_hook(id) {
@@ -617,6 +740,7 @@ impl<S: Storage> Storage for StaleReadStorage<S> {
         topic_id: &TopicId,
         actor_id: &ActorId,
     ) -> Result<Option<(u64, OpId)>, Error> {
+        self.gate_read(GatePoint::Tip(*topic_id));
         self.inner.actor_tip(topic_id, actor_id)
     }
     fn actor_index(

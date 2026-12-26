@@ -633,12 +633,12 @@ fn memory_raced_expiry() {
 pub(super) mod fjall {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::storage::{FjallStorage, Hook, TopicState};
+    use crate::storage::{DatabaseStorage, Hook, TopicState};
     use crate::tests::ownership::*;
 
     /// Pause the `nth` arrival at `point`, counting from zero, on `gate`.
     pub(in crate::tests) fn pause_at(
-        storage: &FjallStorage,
+        storage: &DatabaseStorage,
         point: Hook,
         nth: usize,
         gate: &Arc<Gate>,
@@ -655,7 +655,7 @@ pub(super) mod fjall {
 
     /// Staged and clearing bytes together stay within the total, and every
     /// clearing slot is charged exactly what its keyspace still counts.
-    fn assert_retained(storage: &FjallStorage, limits: &StagingLimits) {
+    fn assert_retained(storage: &DatabaseStorage, limits: &StagingLimits) {
         let slots = storage.slot_bytes().unwrap();
         let retained = slots.iter().map(|(_, counted, _)| counted).sum::<u64>();
         assert!(retained <= limits.total_bytes, "{retained} bytes retained");
@@ -679,11 +679,11 @@ pub(super) mod fjall {
         };
         let dir = tempfile::tempdir().unwrap();
         let open = || {
-            FjallStorage::open(dir.path())
+            DatabaseStorage::open(dir.path())
                 .unwrap()
                 .with_staging_limits(limits)
         };
-        let fail_deletes = |storage: &FjallStorage| {
+        let fail_deletes = |storage: &DatabaseStorage| {
             storage.set_hook(|point| match point {
                 Hook::DeleteChunk => Err(Error::Storage("deletion fails".into())),
                 _ => Ok(()),
@@ -750,7 +750,7 @@ pub(super) mod fjall {
 
     /// Nothing of an unpublished topic is visible to a root or snapshot read.
     pub(in crate::tests) fn assert_hidden(
-        storage: &FjallStorage,
+        storage: &DatabaseStorage,
         topic_id: TopicId,
         actor: ActorId,
         ops: &[Op],
@@ -799,7 +799,7 @@ pub(super) mod fjall {
 
     /// Stage `ops` into a new namespace of `source` and return it with its state.
     pub(in crate::tests) fn staged(
-        storage: &FjallStorage,
+        storage: &DatabaseStorage,
         source: PeerId,
         topic_id: TopicId,
         ops: &[Op],
@@ -827,7 +827,7 @@ pub(super) mod fjall {
 
     fn stale_clearing(boundary: Hook) {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let (first_source, first_topic, first_ops) = history(151, 30, 64);
         let (second_source, second_topic, second_ops) = history(152, 30, 64);
         let (first, _) = staged(&storage, first_source.peer_id(), first_topic, &first_ops);
@@ -854,7 +854,7 @@ pub(super) mod fjall {
     #[test]
     fn fjall_stale_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let (first_source, first_topic, first_ops) = history(153, 20, 64);
         let (second_source, second_topic, second_ops) = history(154, 20, 64);
         let (first, _) = staged(
@@ -891,7 +891,7 @@ pub(super) mod fjall {
     #[test]
     fn fjall_hidden_activation() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let (source, topic_id, ops) = history(155, 800, 8);
         let actor = actor_id_for(topic_id, source.peer_id());
         let (provisional, state) = staged(&storage, source.peer_id(), topic_id, &ops);
@@ -951,7 +951,7 @@ pub(super) mod fjall {
 
     fn late_copy(boundary: Hook) {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let other = storage.clone();
         let (source, topic_id, ops) = history(156, 30, 8);
         let actor = actor_id_for(topic_id, source.peer_id());
@@ -990,7 +990,7 @@ pub(super) mod fjall {
             .op_id;
         let appended = source.storage().get_op(&appended).unwrap().unwrap();
         admit(&other, source.peer_id(), &[appended]).unwrap();
-        let view = |storage: &FjallStorage| {
+        let view = |storage: &DatabaseStorage| {
             (
                 storage.topic_view(&topic_id, None).unwrap(),
                 storage.list_op_ids(&topic_id).unwrap(),
@@ -1015,7 +1015,7 @@ pub(super) mod fjall {
     #[test]
     fn fjall_competing_claim() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let topic_id = TopicId::hash(b"competing-claim");
         let side = |seed: u8| {
             let (_, _, genesis, event) =
@@ -1074,7 +1074,7 @@ pub(super) mod fjall {
         for (point, nth) in steps {
             let dir = tempfile::tempdir().unwrap();
             let state = {
-                let storage = FjallStorage::open(dir.path()).unwrap();
+                let storage = DatabaseStorage::open(dir.path()).unwrap();
                 let (provisional, state) = staged(&storage, source.peer_id(), topic_id, &ops);
                 let seen = AtomicUsize::new(0);
                 storage.set_hook(move |at| {
@@ -1088,7 +1088,7 @@ pub(super) mod fjall {
                 assert!(crashed.is_err(), "{point:?} {nth}");
                 state
             };
-            let storage = FjallStorage::open(dir.path()).unwrap();
+            let storage = DatabaseStorage::open(dir.path()).unwrap();
             if storage.topic_state(&topic_id).unwrap().is_none() {
                 assert_hidden(&storage, topic_id, actor, &ops);
                 let listed = storage.provisional_topics().unwrap();
@@ -1123,7 +1123,7 @@ pub(super) mod fjall {
         let (source, topic_id, ops) = history(161, 30, 64);
         let (other_source, other_topic, other_ops) = history(162, 30, 64);
         let first = {
-            let storage = FjallStorage::open(dir.path()).unwrap();
+            let storage = DatabaseStorage::open(dir.path()).unwrap();
             let (first, _) = staged(&storage, source.peer_id(), topic_id, &ops[..20]);
             let seen = AtomicUsize::new(0);
             storage.set_hook(move |at| {
@@ -1135,12 +1135,12 @@ pub(super) mod fjall {
             assert!(storage.discard_provisional(&first).is_err());
             first
         };
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         assert!(listed(&storage, &first).is_none());
         let (second, _) = staged(&storage, other_source.peer_id(), other_topic, &other_ops);
         assert_eq!(contents(&storage, &second).2, bytes(&other_ops));
         drop(storage);
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let reopened = listed(&storage, &second).unwrap();
         assert_eq!(reopened.bytes, bytes(&other_ops));
         assert_bytes_exact(&storage);
@@ -1162,7 +1162,7 @@ pub(super) mod fjall {
             namespaces: 2,
             ..StagingLimits::MEMORY
         };
-        let storage = FjallStorage::open(dir.path())
+        let storage = DatabaseStorage::open(dir.path())
             .unwrap()
             .with_staging_limits(limits);
         let (source, topic, ops) = history(163, 2, 32);
@@ -1217,12 +1217,12 @@ pub(super) mod fjall {
     #[test]
     fn clearing_fault_global() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let (source, topic, ops) = history(165, 2, 32);
         let (old, _) = staged(&storage, source.peer_id(), topic, &ops);
         storage.set_hook(|at| {
             if at == Hook::DeleteChunk {
-                Err(Error::Fjall(::fjall::Error::Poisoned))
+                Err(Error::Database(refusal()))
             } else {
                 Ok(())
             }
@@ -1233,7 +1233,7 @@ pub(super) mod fjall {
         let refused = storage.open_provisional(source.peer_id(), topic, ops[0].id, now());
         assert!(matches!(
             refused,
-            Err(Error::Fjall(::fjall::Error::Poisoned))
+            Err(Error::Database(error)) if error.kind() == commonstorage::ErrorKind::Refused
         ));
         assert_eq!(storage.slot_bytes().unwrap(), before);
         assert!(storage.provisional_topics().unwrap().is_empty());
@@ -1242,19 +1242,19 @@ pub(super) mod fjall {
     #[test]
     fn stale_view() {
         let dir = tempfile::tempdir().unwrap();
-        assert_stale_view(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_stale_view(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn observed_discard() {
         let dir = tempfile::tempdir().unwrap();
-        assert_observed_discard(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_observed_discard(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn frozen_view() {
         let dir = tempfile::tempdir().unwrap();
-        assert_frozen_view(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_frozen_view(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
@@ -1262,7 +1262,7 @@ pub(super) mod fjall {
         let dirs = std::sync::Mutex::new(Vec::new());
         assert_commit_quota(|limits| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = crate::storage::FjallStorage::open(dir.path())
+            let storage = crate::storage::DatabaseStorage::open(dir.path())
                 .unwrap()
                 .with_staging_limits(limits);
             dirs.lock().unwrap().push(dir);
@@ -1275,7 +1275,7 @@ pub(super) mod fjall {
         let dirs = std::sync::Mutex::new(Vec::new());
         assert_reclaim_fits(|limits| {
             let dir = tempfile::tempdir().unwrap();
-            let storage = crate::storage::FjallStorage::open(dir.path())
+            let storage = crate::storage::DatabaseStorage::open(dir.path())
                 .unwrap()
                 .with_staging_limits(limits);
             dirs.lock().unwrap().push(dir);
@@ -1287,7 +1287,7 @@ pub(super) mod fjall {
     fn raced_quota() {
         let dir = tempfile::tempdir().unwrap();
         assert_raced_quota(|limits| {
-            crate::storage::FjallStorage::open(dir.path())
+            crate::storage::DatabaseStorage::open(dir.path())
                 .unwrap()
                 .with_staging_limits(limits)
         });
@@ -1296,6 +1296,6 @@ pub(super) mod fjall {
     #[test]
     fn raced_expiry() {
         let dir = tempfile::tempdir().unwrap();
-        assert_raced_expiry(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_raced_expiry(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }

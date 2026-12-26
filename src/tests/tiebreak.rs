@@ -1072,7 +1072,7 @@ fn memory_quarantines_orphan() {
 #[test]
 fn fjall_quarantines_orphan() {
     let dir = tempfile::tempdir().unwrap();
-    assert_quarantines_orphan(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    assert_quarantines_orphan(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// Evidence signed on a branch that genesis replacement discarded must not
@@ -1230,10 +1230,10 @@ fn memory_eviction_recovers() {
 #[test]
 fn fjall_eviction_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+    let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
     assert_eviction_recovers(storage, |storage| {
         drop(storage);
-        crate::storage::FjallStorage::open(dir.path()).unwrap()
+        crate::storage::DatabaseStorage::open(dir.path()).unwrap()
     });
 }
 

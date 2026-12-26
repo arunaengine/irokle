@@ -857,39 +857,39 @@ mod fjall {
     #[test]
     fn chain_suspends() {
         let dir = tempfile::tempdir().unwrap();
-        assert_chain_suspends(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_chain_suspends(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn hole_chain() {
         let dir = tempfile::tempdir().unwrap();
-        assert_hole_chain(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_hole_chain(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn wants_fit() {
         let dir = tempfile::tempdir().unwrap();
-        assert_wants_fit(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_wants_fit(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn selection_bounded() {
         let dir = tempfile::tempdir().unwrap();
         assert_selection_bounded(
-            crate::storage::FjallStorage::open(dir.path()).unwrap(),
-            crate::storage::FjallStorage::counters,
+            crate::storage::DatabaseStorage::open(dir.path()).unwrap(),
+            crate::storage::DatabaseStorage::counters,
         );
     }
 
     #[test]
     fn holes_ordered() {
         let dir = tempfile::tempdir().unwrap();
-        assert_holes_ordered(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_holes_ordered(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     #[test]
     fn heads_reached() {
         let dir = tempfile::tempdir().unwrap();
-        assert_heads_reached(crate::storage::FjallStorage::open(dir.path()).unwrap());
+        assert_heads_reached(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 }

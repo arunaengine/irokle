@@ -930,22 +930,22 @@ mod fjall {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         assert_batch_matches(
-            crate_storage::FjallStorage::open(dir_a.path()).unwrap(),
-            crate_storage::FjallStorage::open(dir_b.path()).unwrap(),
+            crate_storage::DatabaseStorage::open(dir_a.path()).unwrap(),
+            crate_storage::DatabaseStorage::open(dir_b.path()).unwrap(),
         );
     }
 
     #[test]
     fn clears_satisfied() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
         assert_clears_satisfied(storage);
     }
 
     #[test]
     fn keeps_newest() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
         assert_stale_ack(storage);
     }
 
@@ -955,7 +955,7 @@ mod fjall {
         let ack_signer = Ed25519Signer::from_bytes(&[97; 32]);
         let peer = ack_signer.peer_id();
         let (topic_id, unsatisfied_id) = {
-            let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
             let irokle = Irokle::with_storage(storage, NodeConfig::default()).unwrap();
             let topic = irokle
                 .create_topic::<Note>(TopicConfig {
@@ -997,7 +997,7 @@ mod fjall {
             (topic.id(), unsatisfied.meta.op_id)
         };
 
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
         let obligations = storage.sync_obligations(&peer, &topic_id).unwrap();
         assert_eq!(obligations.len(), 1);
         assert!(obligation_covers(&storage, &obligations, &unsatisfied_id));
@@ -1006,7 +1006,7 @@ mod fjall {
     #[test]
     fn stale_batch() {
         let dir = tempfile::tempdir().unwrap();
-        assert_stale_batch(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        assert_stale_batch(crate_storage::DatabaseStorage::open(dir.path()).unwrap());
     }
 
     /// A schema 1 database stored acknowledgements without naming the branch they
@@ -1019,7 +1019,7 @@ mod fjall {
         let peer = ack_signer.peer_id();
 
         let (topic_id, op_id, actor_id, actor_seq, metas) = {
-            let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
             let irokle = Irokle::with_storage(storage, NodeConfig::default()).unwrap();
             let topic = irokle
                 .create_topic::<Note>(TopicConfig {
@@ -1064,17 +1064,15 @@ mod fjall {
         // Rewrite the stored record in the schema 1 layout, which had no genesis
         // field, and mark the database as schema 1 again.
         {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = open_database(dir.path());
             let records = db
-                .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
+                .keyspace("records", commonstorage::KeyspaceOptions::default())
                 .unwrap();
             let mut clock = ActorClock::new();
             clock.observe(actor_id, actor_seq);
             let legacy =
                 postcard::to_allocvec(&(peer, topic_id, BTreeSet::from([op_id]), clock)).unwrap();
-            let mut tx = db.write_tx().unwrap();
+            let mut tx = db.transaction().unwrap();
             // A schema 1 file has only the legacy key, never the current one.
             tx.remove(
                 &records,
@@ -1094,7 +1092,7 @@ mod fjall {
                 );
             }
             let nodes = [b"cn".as_slice(), topic_id.as_ref()].concat();
-            let node_keys = ::fjall::Readable::prefix(&tx, &records, nodes)
+            let node_keys = commonstorage::Readable::prefix(&tx, &records, nodes)
                 .map(|item| item.key().unwrap().to_vec())
                 .collect::<Vec<_>>();
             for key in node_keys {
@@ -1105,10 +1103,10 @@ mod fjall {
                 b"sv".to_vec(),
                 postcard::to_allocvec(&1u32).unwrap(),
             );
-            tx.commit().unwrap().unwrap();
+            tx.commit().unwrap();
         }
 
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
         let migrated = storage.peer_ack(&peer, &topic_id).unwrap().unwrap();
         assert_eq!(
             migrated.genesis, None,
@@ -1159,20 +1157,18 @@ mod fjall {
     fn batch_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let (acks, topics, peer) = {
-            let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
             let (_, acks, topics, peer) = batch_ack_fixture(storage);
             (acks, topics, peer)
         };
         // An obligation record nothing can decode makes the clearing step fail
         // after the ack row of the middle topic was staged.
         {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = open_database(dir.path());
             let records = db
-                .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
+                .keyspace("records", commonstorage::KeyspaceOptions::default())
                 .unwrap();
-            let mut tx = db.write_tx().unwrap();
+            let mut tx = db.transaction().unwrap();
             tx.insert(
                 &records,
                 [
@@ -1184,10 +1180,10 @@ mod fjall {
                 .concat(),
                 vec![0xff; 3],
             );
-            tx.commit().unwrap().unwrap();
+            tx.commit().unwrap();
         }
 
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = crate_storage::DatabaseStorage::open(dir.path()).unwrap();
         let irokle = Irokle::with_storage(
             storage,
             NodeConfig {
@@ -1216,14 +1212,14 @@ mod fjall {
     #[test]
     fn backend_causes_survive() {
         for error in [
-            Error::ReopenRequired(::fjall::Error::Poisoned),
+            Error::ReopenRequired(refusal()),
             Error::StoragePressure("disk headroom".into()),
             Error::StorageBuffer {
                 required: 10,
                 limit: 1,
             },
             Error::StorageProbe(std::io::Error::other("probe unavailable")),
-            Error::Fjall(::fjall::Error::Poisoned),
+            Error::Database(refusal()),
         ] {
             shared_failure(error);
         }
@@ -1233,13 +1229,14 @@ mod fjall {
     fn uncertain_ack_reopens() {
         for batch in [false, true] {
             let directory = tempfile::tempdir().unwrap();
-            let storage =
-                StaleReadStorage::new(crate_storage::FjallStorage::open(directory.path()).unwrap());
+            let storage = StaleReadStorage::new(
+                crate_storage::DatabaseStorage::open(directory.path()).unwrap(),
+            );
             let (node, acks, topics, peer) = batch_ack_fixture(storage.clone());
             let before = storage.list_op_ids(&topics[0]).unwrap();
             *storage.ack_fault.lock().unwrap() = Some(AckFault {
                 committed: true,
-                error: Error::ReopenRequired(::fjall::Error::Poisoned),
+                error: Error::ReopenRequired(refusal()),
             });
             let result = if batch {
                 node.apply_sync_acks(&acks[..1]).pop().unwrap()
@@ -1261,7 +1258,7 @@ mod fjall {
                 assert!(storage.peer_ack(&peer, topic).unwrap().is_none());
             }
             drop((node, storage));
-            let reopened = crate_storage::FjallStorage::open(directory.path()).unwrap();
+            let reopened = crate_storage::DatabaseStorage::open(directory.path()).unwrap();
             assert_eq!(reopened.list_op_ids(&topics[0]).unwrap(), before);
             assert!(reopened.peer_ack(&peer, &topics[0]).unwrap().is_some());
             assert!(

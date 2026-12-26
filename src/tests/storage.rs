@@ -1966,16 +1966,21 @@ fn memory_repair_limit() {
     assert_repair_limit(MemoryStorage::new());
 }
 
-#[cfg(feature = "fjall")]
-mod fjall {
+#[cfg(feature = "database")]
+mod database {
+    use commonstorage::{Durability, KeyspaceOptions, Readable};
+
     use crate::tests::storage::*;
 
     /// A purge in small steps removes a long topic as fully as a reset, repeats as a no-op and
     /// leaves every other topic unchanged.
     #[test]
     fn purge_in_steps() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        each_database(assert_purge_steps);
+    }
+
+    fn assert_purge_steps(place: &Place) {
+        let storage = place.store();
         let (purged, kept) = (TopicId::hash(b"purged"), TopicId::hash(b"kept"));
         seed_chain(&storage, purged, 1, &["a", "b", "c", "d", "e"]);
         seed_chain(&storage, kept, 2, &["x"]);
@@ -1992,11 +1997,15 @@ mod fjall {
     /// A long topic purges under a transaction budget that one reset of its indexes exceeds.
     #[test]
     fn purge_within_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_budgeted_purge);
+    }
+
+    fn assert_budgeted_purge(place: &Place) {
         let mut pressure = crate::storage::StoragePressure::default();
         pressure.recovery_buffer_bytes = 128 * 1024;
         let storage =
-            crate_storage::FjallStorage::open_with_pressure(dir.path(), pressure).unwrap();
+            crate_storage::DatabaseStorage::from_database_pressure(place.database(), pressure)
+                .unwrap();
         let topic = TopicId::hash(b"long");
         let events: Vec<String> = (0..500).map(|index| index.to_string()).collect();
         let texts: Vec<&str> = events.iter().map(String::as_str).collect();
@@ -2011,11 +2020,15 @@ mod fjall {
     /// Ops with many children, many dependencies and many actors also purge within the budget.
     #[test]
     fn purge_wide_topic() {
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_wide_purge);
+    }
+
+    fn assert_wide_purge(place: &Place) {
         let mut pressure = crate::storage::StoragePressure::default();
         pressure.recovery_buffer_bytes = 128 * 1024;
         let storage =
-            crate_storage::FjallStorage::open_with_pressure(dir.path(), pressure).unwrap();
+            crate_storage::DatabaseStorage::from_database_pressure(place.database(), pressure)
+                .unwrap();
         let topic = TopicId::hash(b"wide");
         let founder = Ed25519Signer::from_bytes(&[1; 32]);
         let joiners: Vec<Ed25519Signer> = (0..500_u16)
@@ -2069,90 +2082,81 @@ mod fjall {
 
     #[test]
     fn reset_clears() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_reset_clears(storage);
+        each_database(|place| assert_reset_clears(place.store()));
     }
 
     #[test]
     fn reset_atomic() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_reset_atomic(storage);
+        each_database(|place| assert_reset_atomic(place.store()));
     }
 
     #[test]
     fn reset_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_reset_stale(storage);
+        each_database(|place| assert_reset_stale(place.store()));
     }
 
     #[test]
     fn journals_eviction() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        let lost = evict_undelivered(&storage);
-        drop(storage);
-        // Reopened from disk: only what the reset transaction committed is left.
-        let reopened = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_journal_recovers(&reopened, lost);
+        each_database(|place| {
+            let storage = place.store();
+            let lost = evict_undelivered(&storage);
+            drop(storage);
+            // Reopened from disk: only what the reset transaction committed is left.
+            assert_journal_recovers(&place.store(), lost);
+        });
     }
 
     #[test]
     fn bounds_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open_with_persist_mode(
-            dir.path(),
-            ::fjall::PersistMode::Buffer,
-        )
-        .unwrap();
-        assert_journal_bound(storage);
+        each_database(|place| {
+            let (db, durability) = (place.database(), Durability::Buffer);
+            assert_journal_bound(
+                crate_storage::DatabaseStorage::from_database_durability(db, durability).unwrap(),
+            );
+        });
     }
 
     #[test]
-    fn builder_selects_fjall() {
-        let dir = tempfile::tempdir().unwrap();
-        let irokle = Irokle::builder()
-            .with_fjall_path(dir.path())
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(irokle.list_topics().unwrap().is_empty());
+    fn builder_selects_database() {
+        each_database(|place| {
+            let irokle = Irokle::builder()
+                .with_database_path(place.kind, &place.folder)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(irokle.list_topics().unwrap().is_empty());
+        });
     }
 
     #[test]
-    fn builder_accepts_fjall() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
-        let irokle = Irokle::builder()
-            .with_fjall_database(db)
-            .unwrap()
-            .build()
-            .unwrap();
+    fn builder_accepts_database() {
+        each_database(|place| {
+            let irokle = Irokle::builder()
+                .with_database(place.database())
+                .unwrap()
+                .build()
+                .unwrap();
 
-        assert!(irokle.list_topics().unwrap().is_empty());
+            assert!(irokle.list_topics().unwrap().is_empty());
+        });
     }
 
     #[test]
     fn serializes_facades() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_actor_chain(storage);
+        each_database(|place| assert_actor_chain(place.store()));
     }
 
     #[test]
     fn unique_topics() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_unique_topics(storage);
+        each_database(|place| assert_unique_topics(place.store()));
     }
 
     #[test]
     fn persists_state() {
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_state_persists);
+    }
+
+    fn assert_state_persists(place: &Place) {
         let signer = Ed25519Signer::from_bytes(&[7; 32]);
         let config = NodeConfig {
             signer,
@@ -2160,7 +2164,7 @@ mod fjall {
             ..NodeConfig::default()
         };
         let (topic_id, genesis_id, op_id, actor_id, actor_seq) = {
-            let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = place.store();
             let irokle = Irokle::with_storage(storage, config.clone()).unwrap();
             let topic = irokle.create_topic::<Note>(TopicConfig::default()).unwrap();
             let genesis = oplog::topological(irokle.storage(), &topic.id()).unwrap()[0].clone();
@@ -2177,7 +2181,7 @@ mod fjall {
                 rec.meta.actor_seq,
             )
         };
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = place.store();
         assert!(storage.get_op(&op_id).unwrap().is_some());
         assert!(storage.get_meta(&op_id).unwrap().is_some());
         assert_eq!(storage.list_ops(&topic_id).unwrap().len(), 2);
@@ -2204,64 +2208,54 @@ mod fjall {
 
     #[test]
     fn reconciles_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_pending_reconciles(storage);
+        each_database(|place| assert_pending_reconciles(place.store()));
     }
 
     #[test]
     fn rejects_partial() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_rejects_partial(crate_storage::FjallStorage::open(dir.path()).unwrap(), true);
-        let dir = tempfile::tempdir().unwrap();
-        assert_rejects_partial(
-            crate_storage::FjallStorage::open(dir.path()).unwrap(),
-            false,
-        );
+        each_database(|place| assert_rejects_partial(place.store(), true));
+        each_database(|place| assert_rejects_partial(place.store(), false));
     }
 
     #[test]
     fn rejects_dangling() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_rejects_dangling(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_rejects_dangling(place.store()));
     }
 
     #[test]
     fn waiter_purge() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_waiter_purge(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_waiter_purge(place.store()));
     }
 
     #[test]
     fn reset_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_reset_rollback(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_reset_rollback(place.store()));
     }
 
     #[test]
     fn vacuous_obligation() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_vacuous_obligation(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_vacuous_obligation(place.store()));
     }
 
     #[test]
     fn merged_acks() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_merged_acks(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_merged_acks(place.store()));
     }
 
     #[test]
     fn status_counters() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_status_counters(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_status_counters(place.store()));
     }
 
     /// A commit that keeps losing is retried by admission alone, so local and
     /// received writes stop after one budget of attempts, not one per layer.
     #[test]
     fn conflict_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        each_database(assert_conflict_budget);
+    }
+
+    fn assert_conflict_budget(place: &Place) {
+        let storage = place.store();
         let topic_id = TopicId::hash(b"conflict-budget-topic");
         let (log, signer, _, _) = forked_side(storage.clone(), topic_id, 91, [], "one");
         let actor = actor_id_for(topic_id, signer.peer_id());
@@ -2304,68 +2298,62 @@ mod fjall {
 
     #[test]
     fn coalesced_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_coalesced_targets(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_coalesced_targets(place.store()));
     }
 
     #[test]
     fn retains_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_retains_pending(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_retains_pending(place.store()));
     }
 
     #[test]
     fn rejects_subtree() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_rejects_subtree(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_rejects_subtree(place.store()));
     }
 
     #[test]
     fn rejects_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_rejects_mismatch(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_rejects_mismatch(place.store()));
     }
 
     #[test]
     fn status_ordering() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_status_ordering(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_status_ordering(place.store()));
     }
 
     #[test]
     fn replay_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_replay_once(storage, |storage| {
-            drop(storage);
-            crate_storage::FjallStorage::open(dir.path()).unwrap()
+        each_database(|place| {
+            assert_replay_once(place.store(), |storage| {
+                drop(storage);
+                place.store()
+            });
         });
     }
 
     #[test]
     fn attempt_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
-        assert_attempt_order(storage, |storage| {
-            drop(storage);
-            crate_storage::FjallStorage::open(dir.path()).unwrap()
+        each_database(|place| {
+            assert_attempt_order(place.store(), |storage| {
+                drop(storage);
+                place.store()
+            });
         });
     }
 
     /// A status written before attempt identities still reads, and takes one.
     #[test]
     fn reads_legacy() {
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_legacy_status);
+    }
+
+    fn assert_legacy_status(place: &Place) {
         let peer = PeerId::hash(b"legacy-status-peer");
         let topic_id = TopicId::hash(b"legacy-status-topic");
-        drop(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        drop(place.store());
         {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
-            let records = db
-                .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
-                .unwrap();
+            let db = place.database();
+            let records = db.keyspace("records", KeyspaceOptions::default()).unwrap();
             let legacy = (
                 peer,
                 topic_id,
@@ -2377,15 +2365,15 @@ mod fjall {
                 Some(4_u64),
                 Some("dial failed".to_string()),
             );
-            let mut tx = db.write_tx().unwrap();
+            let mut tx = db.transaction().unwrap();
             tx.insert(
                 &records,
                 [b"ss".as_slice(), topic_id.as_ref(), peer.as_ref()].concat(),
                 postcard::to_allocvec(&legacy).unwrap(),
             );
-            tx.commit().unwrap().unwrap();
+            tx.commit().unwrap();
         }
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = place.store();
         let status = storage.sync_statuses(&topic_id).unwrap().remove(0);
         assert_eq!(status.state, crate_storage::SyncPeerState::Behind);
         assert_eq!((status.failed_attempts, status.successful_attempts), (1, 2));
@@ -2401,8 +2389,7 @@ mod fjall {
 
     #[test]
     fn pending_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_pending_bytes(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        each_database(|place| assert_pending_bytes(place.store()));
     }
 
     /// A schema 1 file is upgraded by every facade that opens it at once, exactly
@@ -2410,7 +2397,10 @@ mod fjall {
     /// and the byte counters it never had are rebuilt instead of reading as an empty pool.
     #[test]
     fn upgrade_one() {
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_upgrades_once);
+    }
+
+    fn assert_upgrades_once(place: &Place) {
         let source = node(140);
         let peer = PeerId::hash(b"upgrade-peer");
         let topic = source
@@ -2450,7 +2440,7 @@ mod fjall {
         let actor = actor_id_for(topic.id(), source.peer_id());
         let unknown = OpId::hash(b"upgrade-unknown");
         {
-            let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+            let storage = place.store();
             let log = oplog::Oplog::with_storage(storage.clone());
             log.receive_ops(ops.clone()).unwrap();
             storage
@@ -2467,9 +2457,7 @@ mod fjall {
                 .unwrap();
         }
         {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = place.database();
             downgrade_schema_one(
                 &db,
                 topic.id(),
@@ -2483,9 +2471,7 @@ mod fjall {
             );
         }
 
-        let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
+        let db = place.database();
         let barrier = Arc::new(Barrier::new(2));
         let openers = (0..2)
             .map(|_| {
@@ -2493,7 +2479,7 @@ mod fjall {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    crate_storage::FjallStorage::from_database(db).unwrap()
+                    crate_storage::DatabaseStorage::from_database(db).unwrap()
                 })
             })
             .collect::<Vec<_>>();
@@ -2521,7 +2507,7 @@ mod fjall {
         drop(db);
 
         // Reopening an upgraded file changes nothing.
-        let storage = crate_storage::FjallStorage::open(dir.path()).unwrap();
+        let storage = place.store();
         assert_eq!(
             storage.sync_obligations(&peer, &topic.id()).unwrap().len(),
             2
@@ -2535,29 +2521,26 @@ mod fjall {
     /// Rewrite a current database into the schema 1 layout: peer-first acks without a
     /// branch, peer-first legacy obligations and whole pending records without byte counters.
     fn downgrade_schema_one(
-        db: &::fjall::OptimisticTxDatabase,
+        db: &commonstorage::Database,
         topic_id: TopicId,
         peer: PeerId,
         legacy: &[(BTreeSet<OpId>, ActorClock)],
     ) {
-        let records = db
-            .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
-            .unwrap();
-        let mut tx = db.write_tx().unwrap();
+        let records = db.keyspace("records", KeyspaceOptions::default()).unwrap();
+        let mut tx = db.transaction().unwrap();
         crate_storage::write_legacy_metas(&mut tx, &records).unwrap();
         let mut pending = Vec::new();
-        for item in ::fjall::Readable::prefix(&tx, &records, b"pm") {
+        for item in Readable::prefix(&tx, &records, b"pm") {
             let (key, value) = item.into_inner().unwrap();
             let record: (PeerId, TopicId, BTreeSet<OpId>, u64) =
                 postcard::from_bytes(&value).unwrap();
-            let payload =
-                ::fjall::Readable::get(&tx, &records, [b"pp".as_slice(), &key[2..]].concat())
-                    .unwrap()
-                    .unwrap();
+            let payload = Readable::get(&tx, &records, [b"pp".as_slice(), &key[2..]].concat())
+                .unwrap()
+                .unwrap();
             pending.push((record, postcard::from_bytes::<Op>(&payload).unwrap()));
         }
         for prefix in [b"pp".as_slice(), b"pm", b"pt", b"pr", b"pu", b"pc", b"ps"] {
-            let keys = ::fjall::Readable::prefix(&tx, &records, prefix)
+            let keys = Readable::prefix(&tx, &records, prefix)
                 .map(|item| item.key().unwrap().to_vec())
                 .collect::<Vec<_>>();
             for key in keys {
@@ -2598,7 +2581,7 @@ mod fjall {
         }
         let mut removed = Vec::new();
         for prefix in [b"ak".as_slice(), b"ob", b"pb", b"pq"] {
-            for item in ::fjall::Readable::prefix(&tx, &records, prefix) {
+            for item in Readable::prefix(&tx, &records, prefix) {
                 let (key, value) = item.into_inner().unwrap();
                 if prefix == b"ob" && key.len() == 33 {
                     continue;
@@ -2636,39 +2619,37 @@ mod fjall {
             b"sv".to_vec(),
             postcard::to_allocvec(&1u32).unwrap(),
         );
-        tx.commit().unwrap().unwrap();
+        tx.commit().unwrap();
     }
 
     /// A malformed legacy record fails the upgrade as a whole: the file stays at
     /// schema 1 with nothing half moved, and a future version is refused outright.
     #[test]
     fn refuses_schema() {
-        use ::fjall::Readable;
-        let dir = tempfile::tempdir().unwrap();
+        each_database(assert_schema_refused);
+    }
+
+    fn assert_schema_refused(place: &Place) {
         let peer = PeerId::hash(b"refuse-peer");
         let topic_id = TopicId::hash(b"refuse-topic");
-        drop(crate_storage::FjallStorage::open(dir.path()).unwrap());
+        drop(place.store());
         let unchanged = {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
+            let db = place.database();
             downgrade_schema_one(
                 &db,
                 topic_id,
                 peer,
                 &[(BTreeSet::new(), clock_at(ActorId::hash(b"a"), 1))],
             );
-            let records = db
-                .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
-                .unwrap();
-            let mut tx = db.write_tx().unwrap();
+            let records = db.keyspace("records", KeyspaceOptions::default()).unwrap();
+            let mut tx = db.transaction().unwrap();
             tx.insert(
                 &records,
                 [b"ob".as_slice(), peer.as_ref(), topic_id.as_ref(), &[9; 32]].concat(),
                 vec![0xff; 3],
             );
-            tx.commit().unwrap().unwrap();
-            db.read_tx()
+            tx.commit().unwrap();
+            db.snapshot()
                 .iter(&records)
                 .map(|entry| {
                     let (key, value) = entry.into_inner().unwrap();
@@ -2676,18 +2657,14 @@ mod fjall {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(crate_storage::FjallStorage::open(dir.path()).is_err());
+        assert!(crate_storage::DatabaseStorage::from_database(place.database()).is_err());
         {
-            let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-                .open()
-                .unwrap();
-            let records = db
-                .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
-                .unwrap();
+            let db = place.database();
+            let records = db.keyspace("records", KeyspaceOptions::default()).unwrap();
             let version = records.get(b"sv").unwrap().unwrap();
             assert_eq!(postcard::from_bytes::<u32>(&version).unwrap(), 1);
             assert_eq!(
-                db.read_tx()
+                db.snapshot()
                     .iter(&records)
                     .map(|entry| {
                         let (key, value) = entry.into_inner().unwrap();
@@ -2696,29 +2673,25 @@ mod fjall {
                     .collect::<Vec<_>>(),
                 unchanged
             );
-            let mut tx = db.write_tx().unwrap();
+            let mut tx = db.transaction().unwrap();
             tx.insert(
                 &records,
                 b"sv".to_vec(),
                 postcard::to_allocvec(&99u32).unwrap(),
             );
-            tx.commit().unwrap().unwrap();
+            tx.commit().unwrap();
         }
         assert!(matches!(
-            crate_storage::FjallStorage::open(dir.path()),
+            crate_storage::DatabaseStorage::from_database(place.database()),
             Err(Error::Storage(message)) if message.contains("unsupported")
         ));
-        let db = ::fjall::OptimisticTxDatabase::builder(dir.path())
-            .open()
-            .unwrap();
-        let records = db
-            .keyspace("records", ::fjall::KeyspaceCreateOptions::default)
-            .unwrap();
+        let db = place.database();
+        let records = db.keyspace("records", KeyspaceOptions::default()).unwrap();
         let mut expected = unchanged;
         let (_, version) = expected.iter_mut().find(|(key, _)| key == b"sv").unwrap();
         *version = postcard::to_allocvec(&99u32).unwrap();
         assert_eq!(
-            db.read_tx()
+            db.snapshot()
                 .iter(&records)
                 .map(|entry| {
                     let (key, value) = entry.into_inner().unwrap();
@@ -2731,7 +2704,6 @@ mod fjall {
 
     #[test]
     fn repair_limit() {
-        let directory = tempfile::tempdir().unwrap();
-        assert_repair_limit(crate::storage::FjallStorage::open(directory.path()).unwrap());
+        each_database(|place| assert_repair_limit(place.store()));
     }
 }

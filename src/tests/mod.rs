@@ -1,6 +1,9 @@
 #[cfg(feature = "iroh")]
 mod acceptance;
 mod ack;
+#[cfg(feature = "iroh")]
+mod ahead;
+mod batches;
 #[cfg(all(feature = "fjall", feature = "iroh"))]
 mod bench;
 #[cfg(all(feature = "fjall", feature = "iroh"))]
@@ -14,12 +17,16 @@ mod clocks;
 #[cfg(feature = "iroh")]
 mod combined;
 mod core;
+#[cfg(feature = "database")]
+mod durability;
 #[cfg(feature = "iroh")]
 mod exchange;
 #[cfg(feature = "iroh")]
 mod fallback;
 #[cfg(feature = "iroh")]
 mod genesis;
+#[cfg(feature = "database")]
+mod held;
 mod history;
 mod holes;
 mod integrated;
@@ -38,6 +45,8 @@ mod provisional;
 mod requests;
 mod slices;
 mod snapshot;
+#[cfg(feature = "database")]
+mod staged;
 mod staging;
 mod storage;
 #[cfg(all(feature = "fjall", target_os = "linux", target_pointer_width = "64"))]

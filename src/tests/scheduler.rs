@@ -395,15 +395,7 @@ async fn expiry_spares_settled() {
     let [first, second] = topics;
     publish(&bob, first, 1, 1);
     publish(&alice, first, 1, 1);
-    let stalled = alice
-        .open_topic::<Note>(second)
-        .unwrap()
-        .publish(Note {
-            text: "stalled".into(),
-        })
-        .unwrap()
-        .meta
-        .op_id;
+    publish(&alice, second, 1, 1);
     let bob_peer = bob.peer_id();
     let scheduler = &net.resync_scheduler;
     scheduler.schedule_now(bob_peer, first, false);
@@ -414,7 +406,7 @@ async fn expiry_spares_settled() {
 
     let gate = Arc::new(Gate::default());
     let release = gate.releaser();
-    storage.arm_read(GatePoint::Meta(stalled), Arc::clone(&gate));
+    storage.arm_read(GatePoint::Admit(second), Arc::clone(&gate));
     // The deadline is taken from this config; the streams keep the long timeout.
     let deadline = IrohRuntimeConfig {
         connect_timeout: Duration::ZERO,
@@ -675,7 +667,7 @@ async fn memory_expired_staging() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fjall_expired_staging() {
     let dir = tempfile::tempdir().unwrap();
-    assert_expired_staging(crate::storage::FjallStorage::open(dir.path()).unwrap()).await;
+    assert_expired_staging(crate::storage::DatabaseStorage::open(dir.path()).unwrap()).await;
 }
 
 /// A claimed attempt is held while more attempts than a status remembers
@@ -912,8 +904,8 @@ async fn staging_server(
     peers: [PeerId; 2],
     limits: crate::storage::StagingLimits,
 ) -> (
-    Irokle<crate::storage::FjallStorage>,
-    Arc<IrohNet<crate::storage::FjallStorage>>,
+    Irokle<crate::storage::DatabaseStorage>,
+    Arc<IrohNet<crate::storage::DatabaseStorage>>,
 ) {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
         .secret_key(secret.clone())
@@ -922,7 +914,7 @@ async fn staging_server(
         .bind()
         .await
         .unwrap();
-    let storage = crate::storage::FjallStorage::open(path)
+    let storage = crate::storage::DatabaseStorage::open(path)
         .unwrap()
         .with_staging_limits(limits);
     let node = Irokle::builder()

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::node::Ahead;
 use crate::sync::{SyncMessage, SyncSummary};
 use crate::{Irokle, MemoryStorage, PeerId, ReceiveOutcome, Storage, TopicEviction};
 
@@ -43,6 +44,8 @@ const MAX_PEER_CONNECTIONS: usize = 4;
 /// unavailable; this prevents one slow peer from delaying every inbound
 /// connection.
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// How often statuses that no other commit has taken along are looked for.
+const STATUS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RESYNC_PEERS: usize = 8;
 const MAX_RESYNC_TOPICS: usize = 1024;
 const MAX_STREAM_MESSAGES: usize = 4096;
@@ -63,6 +66,9 @@ const RESYNC_PROGRESS_TURN: Duration = Duration::ZERO;
 /// it reports what it reached. Bounds the caller's wait instead of paging on
 /// until the peer stops publishing.
 const SYNC_NOW_PAGES: usize = 64;
+/// Bytes of own ops that the first message to a peer brings along, over all its topics. What
+/// does not fit follows as pages.
+const FIRST_OPS_BYTES: usize = 8 * 1024 * 1024;
 /// Staging receipts remembered per peer and topic, oldest dropped first.
 const MAX_BOOTSTRAP_RECEIPTS: usize = 1024;
 const RECEIPT_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -369,6 +375,7 @@ pub struct SharedNet<S: Storage> {
     // Optional sink for remote genesis evictions; the journal remains the
     // recovery path when no sink is configured.
     eviction_sink: Option<tokio::sync::mpsc::UnboundedSender<TopicEviction>>,
+    received_sink: Option<tokio::sync::mpsc::UnboundedSender<BTreeSet<crate::TopicId>>>,
     /// Measurements a test reads; empty outside tests.
     probes: TestProbes,
 }
@@ -539,10 +546,24 @@ impl<S: Storage> IrohNet<S> {
                 bulk_lane: Arc::new(tokio::sync::Semaphore::new(BULK_JOBS)),
                 attempt_epoch,
                 eviction_sink,
+                received_sink: None,
                 probes: TestProbes::default(),
             }),
         }
         .checked_threads())
+    }
+
+    /// Tells `sink` the topics that got ops which this net asked a peer for, also in its background
+    /// syncs, so an application can apply them. What peers push arrives with the caller of
+    /// `SharedNet::handle_messages`. Set it before the net is shared.
+    pub fn with_received_sink(
+        mut self,
+        sink: tokio::sync::mpsc::UnboundedSender<BTreeSet<crate::TopicId>>,
+    ) -> io::Result<Self> {
+        let shared = Arc::get_mut(&mut self.shared);
+        let shared = shared.ok_or_else(|| io::Error::other("the net is shared already"))?;
+        shared.received_sink = Some(sink);
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -652,6 +673,13 @@ impl<S: Storage> IrohNet<S> {
         // Awaiting this from inside such a task would wait for itself.
         self.tasks.wait_idle().await;
         self.goals.clear();
+        let shared = Arc::clone(&self.shared);
+        let saved = tokio::task::spawn_blocking(move || shared.node.storage().save_statuses());
+        match saved.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "failed to store peer statuses"),
+            Err(error) => tracing::warn!(%error, "failed to store peer statuses"),
+        }
     }
 
     /// Like [`Self::shutdown`], but gives up waiting after `timeout` and
@@ -734,6 +762,31 @@ impl<S: Storage> SharedNet<S> {
             scheduled += 1;
         }
         Ok(scheduled)
+    }
+
+    /// Schedules the peers that may miss ops of `topic_id` that `source` just sent. A peer that
+    /// `source` syncs with itself, and `source`, get a moment to exchange them on their own, so
+    /// the same ops do not travel twice; whether anything is still owed is asked when it is due.
+    pub(crate) fn schedule_forwards(
+        &self,
+        source: PeerId,
+        topic_id: crate::TopicId,
+    ) -> io::Result<()> {
+        let state = self.node.storage().topic_state(&topic_id);
+        let Some(state) = state.map_err(invalid_data)? else {
+            return Ok(());
+        };
+        let direct = self.node.peer_targets(topic_id, source, &state);
+        for peer_id in self.node.sync_peers(topic_id, &state) {
+            if peer_id == source || direct.contains(&peer_id) {
+                let after = self.runtime.resync_initial_backoff;
+                self.resync_scheduler
+                    .schedule_after(peer_id, topic_id, after, false);
+            } else if self.target_needs_sync(peer_id, topic_id)? {
+                self.schedule_resync(peer_id, topic_id);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -969,6 +1022,9 @@ impl<S: Storage> IrohNet<S> {
             let mut rechecks = tokio::task::JoinSet::new();
             rechecks.spawn(run_rechecks(Weak::clone(&net), returned, runtime));
             let mut syncs = tokio::task::JoinSet::new();
+            let mut saves = tokio::task::JoinSet::new();
+            let mut save_tick = tokio::time::interval(STATUS_SAVE_INTERVAL);
+            save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 if !dispatch_due_resyncs(&net, &mut syncs, runtime) {
                     break;
@@ -1030,10 +1086,25 @@ impl<S: Storage> IrohNet<S> {
                             tracing::warn!(%error, "resync batch task failed");
                         }
                     }
+                    Some(saved) = saves.join_next(), if !saves.is_empty() => {
+                        if let Ok(Err(error)) = &saved {
+                            tracing::warn!(%error, "failed to store peer statuses");
+                        }
+                    }
+                    // Without other commits nothing else would store the last statuses.
+                    _ = save_tick.tick(), if saves.is_empty() => {
+                        if let Some(current) = net.upgrade()
+                            && current.node.storage().statuses_due()
+                        {
+                            saves.spawn(async move { current.save_statuses().await });
+                        }
+                    }
                     _ = notify.notified() => {}
                     _ = &mut due_sleep => {}
                 }
             }
+            saves.abort_all();
+            while saves.join_next().await.is_some() {}
             syncs.abort_all();
             sweeps.abort_all();
             rechecks.abort_all();
@@ -1090,7 +1161,7 @@ impl<S: Storage> SharedNet<S> {
                     runtime.resync_max_backoff,
                 );
             }
-            #[cfg(feature = "fjall")]
+            #[cfg(feature = "database")]
             ExchangeState::Reconcile => {
                 self.resync_scheduler.complete_failed(
                     claim.settle(),
@@ -1108,8 +1179,9 @@ impl<S: Storage> SharedNet<S> {
         }
     }
 
-    /// Reevaluates a target after peer evidence changed. Evidence may re-arm a
-    /// target, but never completes or deletes an attempt it does not own.
+    /// Reevaluates a target after peer evidence changed. Evidence may re-arm a target, but never
+    /// completes or deletes an attempt it does not own. What it shows missing may be on its way
+    /// already, so the target is due after a moment; who has new work schedules it at once.
     fn reconsider_target(&self, peer_id: PeerId, topic_id: crate::TopicId) {
         let needs_sync = match self.target_needs_sync(peer_id, topic_id) {
             Ok(needs_sync) => needs_sync,
@@ -1119,7 +1191,9 @@ impl<S: Storage> SharedNet<S> {
             }
         };
         if needs_sync {
-            self.resync_scheduler.reconsider(peer_id, topic_id);
+            let after = self.runtime.resync_initial_backoff;
+            self.resync_scheduler
+                .reconsider_after(peer_id, topic_id, after);
         }
     }
 
@@ -1255,6 +1329,13 @@ impl<S: Storage> SharedNet<S> {
 }
 
 impl<S: Storage> IrohNet<S> {
+    async fn save_statuses(&self) -> io::Result<()> {
+        self.run_job(Lane::Control, |shared| {
+            (shared.node.storage().save_statuses()).map_err(invalid_data)
+        })
+        .await?
+    }
+
     async fn schedule_startup_resync(self: &Arc<Self>) -> io::Result<usize> {
         self.schedule_sweep().await
     }
@@ -1495,6 +1576,26 @@ impl<S: Storage> IrohNet<S> {
         peer: iroh::EndpointAddr,
         topic_ids: &[crate::TopicId],
     ) -> BTreeMap<crate::TopicId, io::Result<()>> {
+        self.exchange_topics(peer, topic_ids, false).await
+    }
+
+    /// Brings one peer the ops this node wrote to `topic_ids`: a topic is `Ok` once the peer has
+    /// confirmed them, mostly within one exchange. A push too large for it, or of ops whose
+    /// dependencies the peer lacks, goes on as [`Self::sync_topics_now`] does and may also fetch.
+    pub async fn push_topics_now(
+        &self,
+        peer: iroh::EndpointAddr,
+        topic_ids: &[crate::TopicId],
+    ) -> BTreeMap<crate::TopicId, io::Result<()>> {
+        self.exchange_topics(peer, topic_ids, true).await
+    }
+
+    async fn exchange_topics(
+        &self,
+        peer: iroh::EndpointAddr,
+        topic_ids: &[crate::TopicId],
+        push: bool,
+    ) -> BTreeMap<crate::TopicId, io::Result<()>> {
         let _task = match self.tasks.enter() {
             Ok(task) => task,
             Err(error) => {
@@ -1542,7 +1643,9 @@ impl<S: Storage> IrohNet<S> {
             if paging.is_empty() {
                 break;
             }
-            let mut outcomes = self.run_topic_batch(peer.clone(), &paging, None).await;
+            let mut outcomes = self
+                .run_topic_batch(peer.clone(), &paging, None, push)
+                .await;
             for topic_id in std::mem::take(&mut paging) {
                 let result = outcomes.results.remove(&topic_id).unwrap_or(Ok(()));
                 let advancing = outcomes.advanced.contains(&topic_id);
@@ -1755,7 +1858,7 @@ impl<S: Storage> IrohNet<S> {
         let remote_peer_id = peer_from_endpoint(peer.id);
         let endpoint_id = peer.id;
         let outcomes = self
-            .run_topic_batch(peer, topic_ids, Some((lease, runtime)))
+            .run_topic_batch(peer, topic_ids, Some((lease, runtime)), false)
             .await;
         let noted = outcomes
             .results
@@ -1863,31 +1966,35 @@ impl<S: Storage> IrohNet<S> {
     }
 
     /// Syncs topic_ids through batched fingerprint, data/request and ACK
-    /// exchanges, returning one outcome per topic.
+    /// exchanges, returning one outcome per topic. A `push` ends for a topic once
+    /// the peer holds what this node wrote to it.
     async fn run_topic_batch(
         &self,
         peer: iroh::EndpointAddr,
         topic_ids: &[crate::TopicId],
         mut settle: Option<(&mut ResyncLease, IrohRuntimeConfig)>,
+        push: bool,
     ) -> BatchOutcomes {
         let remote_peer_id = peer_from_endpoint(peer.id);
         let mut outcomes = BTreeMap::new();
         let mut advanced = BTreeSet::new();
         let mut settled = BTreeSet::new();
 
-        let mut fingerprints = BTreeMap::new();
-        let mut request = Vec::with_capacity(topic_ids.len() * 2);
+        let mut firsts = BTreeMap::new();
+        let mut request = Vec::with_capacity(topic_ids.len() * 3);
         let topics = topic_ids.to_vec();
         let prepared = self
             .run_job(Lane::Control, move |shared| {
+                // The answers to an open, its data and its fingerprint must fit the stream too.
+                let mut room = match topics.len() <= shared.limits.batch_messages / 2 {
+                    true => FIRST_OPS_BYTES.min(shared.limits.bytes / 2),
+                    false => 0,
+                };
                 topics
                     .into_iter()
                     .map(|topic_id| {
-                        let prepared = shared
-                            .node
-                            .sync_fingerprint(topic_id)
-                            .map(|fingerprint| (shared.node.sync_open(topic_id), fingerprint));
-                        (topic_id, prepared)
+                        let first = shared.first_messages(remote_peer_id, topic_id, &mut room);
+                        (topic_id, first)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1903,17 +2010,19 @@ impl<S: Storage> IrohNet<S> {
         };
         for (topic_id, prepared) in prepared {
             match prepared {
-                Ok((open, fingerprint)) => {
-                    request.push(SyncMessage::Open(open));
-                    fingerprints.insert(topic_id, fingerprint.fingerprint);
-                    request.push(SyncMessage::Fingerprint(fingerprint));
+                Ok((_, first)) if push && first.confirmed => {
+                    outcomes.insert(topic_id, Ok(()));
+                }
+                Ok((messages, first)) => {
+                    request.extend(messages);
+                    firsts.insert(topic_id, first);
                 }
                 Err(error) => {
-                    outcomes.insert(topic_id, Err(invalid_data(error)));
+                    outcomes.insert(topic_id, Err(error));
                 }
             }
         }
-        if fingerprints.is_empty() {
+        if firsts.is_empty() {
             return BatchOutcomes::new(outcomes, advanced, settled);
         }
         let (responses, charge) = match self
@@ -1923,36 +2032,46 @@ impl<S: Storage> IrohNet<S> {
         {
             Ok(responses) => responses,
             Err(error) => {
-                for topic_id in fingerprints.keys() {
+                for topic_id in firsts.keys() {
                     outcomes.insert(*topic_id, Err(clone_error(&error)));
                 }
                 return BatchOutcomes::new(outcomes, advanced, settled);
             }
         };
+        drop(request);
 
-        let mut matching = BTreeMap::new();
+        let mut matching = BTreeSet::new();
         let mut summaries = BTreeMap::new();
+        let mut acks = Vec::new();
         for response in responses {
             match response {
                 SyncMessage::Fingerprint(remote) => {
-                    if fingerprints.get(&remote.topic_id) != Some(&remote.fingerprint) {
-                        continue;
+                    if firsts.get(&remote.topic_id).map(|first| first.fingerprint)
+                        == Some(remote.fingerprint)
+                    {
+                        matching.insert(remote.topic_id);
                     }
-                    matching.insert(remote.topic_id, remote.fingerprint);
                 }
-                SyncMessage::Summary(summary) if fingerprints.contains_key(&summary.topic_id) => {
+                SyncMessage::Summary(summary) if firsts.contains_key(&summary.topic_id) => {
                     summaries.insert(summary.topic_id, summary);
                 }
-                SyncMessage::Failure(failure) if fingerprints.contains_key(&failure.topic_id) => {
+                SyncMessage::Failure(failure) if firsts.contains_key(&failure.topic_id) => {
                     outcomes.insert(failure.topic_id, Err(topic_failed(&failure)));
                     summaries.remove(&failure.topic_id);
                 }
+                SyncMessage::Ack(ack)
+                    if firsts.contains_key(&ack.topic_id) && ack.peer_id == remote_peer_id =>
+                {
+                    acks.push(ack);
+                }
+                // The peer only staged the ops, and its summary says how far it got.
+                SyncMessage::Receipt(receipt) if firsts.contains_key(&receipt.topic_id) => {}
                 other => {
                     let error = invalid_data(format!(
                         "unexpected sync response {}",
                         _message_type_name(&other)
                     ));
-                    for topic_id in fingerprints.keys() {
+                    for topic_id in firsts.keys() {
                         outcomes
                             .entry(*topic_id)
                             .or_insert_with(|| Err(clone_error(&error)));
@@ -1964,40 +2083,17 @@ impl<S: Storage> IrohNet<S> {
         // Two identically damaged stores still match, so the local integrity
         // check decides whether a matching fingerprint counts as synced.
         let held_charge = Arc::clone(&charge);
+        let topics = firsts.keys().copied().collect::<Vec<_>>();
         let decided = self
             .run_job(Lane::Control, move |shared| {
-                let decided = matching
-                    .into_iter()
-                    .map(|(topic_id, fingerprint)| {
-                        if !shared.topic_is_whole(topic_id) {
-                            return (
-                                topic_id,
-                                Err(invalid_data(
-                                    "local topic is incomplete despite a matching fingerprint",
-                                )),
-                            );
-                        }
-                        let outcome = shared
-                            .node
-                            .record_fingerprint(remote_peer_id, topic_id, fingerprint)
-                            .map_err(invalid_data)
-                            .and_then(|matched| {
-                                if matched {
-                                    Ok(())
-                                } else {
-                                    Err(invalid_data("topic changed during fingerprint exchange"))
-                                }
-                            });
-                        (topic_id, outcome)
-                    })
-                    .collect::<Vec<_>>();
+                let decided = shared.settle_firsts(remote_peer_id, firsts, &matching, &acks, push);
                 (decided, held_charge)
             })
             .await;
         let decided = match decided {
             Ok((decided, _held_charge)) => decided,
             Err(error) => {
-                for topic_id in fingerprints.keys() {
+                for topic_id in &topics {
                     outcomes
                         .entry(*topic_id)
                         .or_insert_with(|| Err(clone_error(&error)));
@@ -2007,9 +2103,9 @@ impl<S: Storage> IrohNet<S> {
         };
         for (topic_id, outcome) in decided {
             summaries.remove(&topic_id);
-            outcomes.insert(topic_id, outcome);
+            outcomes.entry(topic_id).or_insert(outcome);
         }
-        for topic_id in fingerprints.keys() {
+        for topic_id in &topics {
             if !outcomes.contains_key(topic_id) && !summaries.contains_key(topic_id) {
                 outcomes
                     .entry(*topic_id)
@@ -2092,6 +2188,160 @@ impl<S: Storage> IrohNet<S> {
 }
 
 impl<S: Storage> SharedNet<S> {
+    /// The first messages about one topic: its open, the ops this node wrote since the last proof
+    /// of what the peer holds, and the fingerprint of the state with them. Ops of others are left
+    /// out, since who wrote them brings them, and take at most `room`.
+    fn first_messages(
+        &self,
+        peer_id: PeerId,
+        topic_id: crate::TopicId,
+        room: &mut usize,
+    ) -> io::Result<(Vec<SyncMessage>, FirstState)> {
+        let own = self.node.own_actor(topic_id);
+        let read = self.node.storage().read_snapshot(|read| {
+            let Some(view) = read.topic_view(&topic_id, Some(&peer_id))? else {
+                return Ok(None);
+            };
+            let integrity = self.node.integrity_in(read, &view)?;
+            if !integrity.is_complete() {
+                return Ok(None);
+            }
+            let fingerprint = crate::sync::digest_for(&view, &integrity)?;
+            let genesis = Some(view.state.genesis);
+            let seq = view.clock.get(&own);
+            let members = &view.state.members;
+            let shared = members.contains(&peer_id) && members.contains(&self.node.peer_id());
+            let known = (view.ack.as_ref()).filter(|ack| shared && ack.genesis == genesis);
+            // Ops of an earlier series of this node are not sent below, so while the peer may lack
+            // one, only the whole exchange ends a push.
+            let covered = view.clock.iter().all(|(actor, seq)| {
+                *actor == own
+                    || known.is_some_and(|ack| ack.clock.get(actor) >= *seq)
+                    || !actor.belongs_to(topic_id, self.node.peer_id())
+            });
+            let known = known.map(|ack| ack.clock.get(&own));
+            let mut ops = Vec::new();
+            for (_, op_id) in match known {
+                Some(after) if after < seq => {
+                    read.actor_range(&topic_id, &own, after, MAX_DATA_OPS)?
+                }
+                _ => Vec::new(),
+            } {
+                let Some(op) = read.get_op(&op_id)? else {
+                    break;
+                };
+                let bytes = postcard::experimental::serialized_size(&op)?;
+                if bytes > *room {
+                    break;
+                }
+                *room -= bytes;
+                ops.push(op);
+            }
+            let proof = (shared && integrity.certifies(&view)).then(|| crate::storage::PeerAck {
+                peer_id,
+                topic_id,
+                genesis,
+                heads: view.state.heads.clone(),
+                clock: view.clock.clone(),
+            });
+            let first = FirstState {
+                fingerprint,
+                proof,
+                own: covered.then_some((view.state.genesis, own, seq)),
+                confirmed: covered && known.is_some_and(|known| known >= seq),
+            };
+            Ok(Some((view.state.event_type_id, ops, first)))
+        });
+        let (event_type_id, ops, first) = match read.map_err(invalid_data)? {
+            Some(read) => read,
+            // The scan of the topic ends before its fingerprint says anything.
+            None => {
+                let fingerprint = self.node.sync_fingerprint(topic_id).map_err(invalid_data)?;
+                let first = FirstState {
+                    fingerprint: fingerprint.fingerprint,
+                    proof: None,
+                    own: None,
+                    confirmed: false,
+                };
+                let open = SyncMessage::Open(self.node.sync_open(topic_id));
+                return Ok((vec![open, SyncMessage::Fingerprint(fingerprint)], first));
+            }
+        };
+        let open =
+            crate::sync::SyncEngine::<S>::open(topic_id, self.node.peer_id(), Some(event_type_id));
+        let mut messages = vec![SyncMessage::Open(open)];
+        messages.extend(crate::net::sync_data_page(topic_id, ops, 1, usize::MAX)?.messages);
+        messages.push(SyncMessage::Fingerprint(crate::sync::SyncFingerprint {
+            topic_id,
+            fingerprint: first.fingerprint,
+        }));
+        Ok((messages, first))
+    }
+
+    /// Stores what the answers to the first messages prove, in one commit, and returns the topics
+    /// that are done: those whose fingerprints match, and in a `push` those whose own ops the
+    /// peer holds. An equal fingerprint proves the state it was made of, whatever came since.
+    fn settle_firsts(
+        &self,
+        peer_id: PeerId,
+        firsts: BTreeMap<crate::TopicId, FirstState>,
+        matching: &BTreeSet<crate::TopicId>,
+        acks: &[crate::sync::SyncAck],
+        push: bool,
+    ) -> Vec<(crate::TopicId, io::Result<()>)> {
+        let mut decided = Vec::new();
+        let mut proofs = Vec::new();
+        let mut unproven = BTreeMap::new();
+        let mut pushed = Vec::new();
+        for (topic_id, first) in firsts {
+            match (matching.contains(&topic_id), first.proof, first.own) {
+                (true, Some(proof), _) => proofs.push(proof),
+                (true, None, _) if self.topic_is_whole(topic_id) => {
+                    unproven.insert(topic_id, first.fingerprint);
+                }
+                (true, None, _) => {
+                    let incomplete = "local topic is incomplete despite a matching fingerprint";
+                    decided.push((topic_id, Err(invalid_data(incomplete))));
+                }
+                (false, _, Some(own)) if push => pushed.push((topic_id, own)),
+                (false, ..) => {}
+            }
+        }
+        let topics = proofs.iter().map(|proof| proof.topic_id);
+        let topics = topics.collect::<Vec<_>>();
+        let (acked, proven) = self.node.settle_evidence(acks, proofs);
+        for (ack, result) in acks.iter().zip(acked) {
+            if let Err(error) = result {
+                decided.push((ack.topic_id, Err(invalid_data(error))));
+            }
+        }
+        for (topic_id, result) in topics.into_iter().zip(proven) {
+            decided.push((topic_id, result.map_err(invalid_data)));
+        }
+        for (topic_id, matched) in self.node.record_fingerprints(peer_id, unproven) {
+            let outcome = match matched.map_err(invalid_data) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(invalid_data("topic changed during fingerprint exchange")),
+                Err(error) => Err(error),
+            };
+            decided.push((topic_id, outcome));
+        }
+        for (topic_id, (genesis, own, seq)) in pushed {
+            match self.node.storage().peer_ack(&peer_id, &topic_id) {
+                Ok(ack) => {
+                    let holds = ack.is_some_and(|ack| {
+                        ack.genesis == Some(genesis) && ack.clock.get(&own) >= seq
+                    });
+                    if holds {
+                        decided.push((topic_id, Ok(())));
+                    }
+                }
+                Err(error) => decided.push((topic_id, Err(invalid_data(error)))),
+            }
+        }
+        decided
+    }
+
     /// Plans topics from `queue`, after `held`, into one group that fits a
     /// stream. The first planned topic that does not fit is returned as `next`
     /// with the unplanned rest, so planning never runs ahead of sending.
@@ -2879,6 +3129,22 @@ impl<S: Storage> SharedNet<S> {
         let mut summaries = BTreeMap::new();
         let mut outcomes = BTreeMap::new();
         let mut received = BTreeSet::new();
+        // The loop below ends at a response outside the group, so nothing behind one is taken.
+        let data = responses
+            .iter()
+            .take_while(|response| {
+                !matches!(response, SyncMessage::Open(_) | SyncMessage::Fingerprint(_))
+                    && message_topic_id(response).is_some_and(|id| group_topics.contains(&id))
+            })
+            .filter_map(|response| match response {
+                SyncMessage::Data(data) => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let ahead = self.node.admit_ahead(remote_peer_id, &data, |state| {
+            let genesis = geneses.get(&state.topic_id).copied().flatten();
+            genesis.is_none_or(|genesis| genesis == state.genesis)
+        });
         for response in responses {
             match response {
                 SyncMessage::Ack(ack) if group_topics.contains(&ack.topic_id) => {
@@ -2942,6 +3208,7 @@ impl<S: Storage> SharedNet<S> {
                                 remote_peer_id,
                                 data,
                                 geneses.get(&data_topic_id).copied().flatten(),
+                                &ahead,
                             )
                         });
                     match received {
@@ -2950,7 +3217,9 @@ impl<S: Storage> SharedNet<S> {
                         Ok(ReceiveOutcome::Acked { ack, evictions }) => {
                             let ack = *ack;
                             self.forward_evictions(evictions);
-                            if let Err(error) = self.schedule_topic_recheck(data_topic_id) {
+                            if let Err(error) =
+                                self.schedule_forwards(remote_peer_id, data_topic_id)
+                            {
                                 tracing::warn!(%data_topic_id, %error, "failed to schedule received topic resync");
                             }
                             let replies = followups.entry(data_topic_id).or_default();
@@ -2987,6 +3256,10 @@ impl<S: Storage> SharedNet<S> {
                     };
                 }
             }
+        }
+        if let Some(sink) = self.received_sink.as_ref().filter(|_| !received.is_empty()) {
+            // Without a listener the ops wait for the application's own pass.
+            let _ = sink.send(std::mem::take(&mut received));
         }
         for (topic_id, request) in requests {
             let budget = crate::sync::PageBudget::from_credit(request.credit);
@@ -3353,6 +3626,11 @@ impl<S: Storage> SharedNet<S> {
         })?;
         exchange::stream_fits(&messages, self.limits)?;
         let mut session = SyncSession::new(peer);
+        let source = peer_from_endpoint(peer);
+        let data = session::receivable_data(source, &messages);
+        session.ahead = self
+            .node
+            .admit_ahead(source, &data, |state| may_open_topic(state, source));
         for message in messages {
             session.handle(self, message)?;
             session.hold(&self.budget)?;
@@ -3415,125 +3693,133 @@ impl<S: Storage> SharedNet<S> {
         Ok(targets)
     }
 
+    /// Asks a peer for what its summary shows beyond this side. A summary equal to this side's
+    /// state proves what the peer holds, as an equal fingerprint does.
     fn summary_reply(
         &self,
         peer_id: PeerId,
         summary: &SyncSummary,
-    ) -> io::Result<Vec<SyncMessage>> {
+    ) -> io::Result<(Vec<SyncMessage>, Option<crate::storage::PeerAck>)> {
+        let fingerprint = crate::sync::SyncFingerprint {
+            topic_id: summary.topic_id,
+            fingerprint: summary.fingerprint,
+        };
+        if let (_, Some(evidence)) = self.compare_fingerprint(peer_id, &fingerprint)? {
+            return Ok((Vec::new(), Some(evidence)));
+        }
         let request = self
             .node
             .plan_sync_request(peer_id, summary)
             .map_err(invalid_data)?;
         if request.wants.is_empty() && request.actor_range_hints.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        Ok(vec![SyncMessage::Request(request)])
+        Ok((vec![SyncMessage::Request(request)], None))
+    }
+
+    /// The summary of a topic that `peer_id` opened, with what it already staged here of a topic
+    /// this side does not hold. Unknown topics return an empty one, so an inviter can bootstrap a
+    /// new member by pushing the signed history; a topic closed to the peer gets no answer.
+    pub(super) fn open_reply(
+        &self,
+        peer_id: PeerId,
+        topic_id: crate::TopicId,
+    ) -> io::Result<Vec<SyncMessage>> {
+        // The permission and the summary come from one snapshot.
+        let summary = self
+            .node
+            .storage()
+            .read_snapshot(|read| {
+                if let Some(view) = read.topic_view(&topic_id, None)?
+                    && !may_open_topic(&view.state, peer_id)
+                {
+                    return Ok(None);
+                }
+                let sync = self.node.sync_engine();
+                sync.summary_in(read, topic_id).map(Some)
+            })
+            .map_err(invalid_data)?;
+        let Some(mut summary) = summary else {
+            return Ok(Vec::new());
+        };
+        if summary.genesis.is_none()
+            && let Some(staged) = self
+                .node
+                .staged_topic(peer_id, topic_id)
+                .map_err(invalid_data)?
+            && let Some(genesis) = staged.genesis
+        {
+            summary.staged = Some(crate::sync::SyncReceipt {
+                topic_id,
+                genesis,
+                session: staged.session,
+                clock: staged.clock,
+            });
+        }
+        Ok(vec![SyncMessage::Summary(summary)])
+    }
+
+    /// Answers a peer's fingerprint with this side's own if both match, or else with a summary.
+    /// A match of a member also proves what it holds, which the caller stores.
+    pub(super) fn compare_fingerprint(
+        &self,
+        peer_id: PeerId,
+        fingerprint: &crate::sync::SyncFingerprint,
+    ) -> io::Result<(Vec<SyncMessage>, Option<crate::storage::PeerAck>)> {
+        let topic_id = fingerprint.topic_id;
+        let compared = self
+            .node
+            .storage()
+            .read_snapshot(|read| {
+                let Some(view) = read.topic_view(&topic_id, None)? else {
+                    return Ok(None);
+                };
+                if !may_open_topic(&view.state, peer_id) {
+                    return Ok(None);
+                }
+                // One integrity answer serves the digest, the verdict and the summary.
+                let integrity = self.node.integrity_in(read, &view)?;
+                let local = crate::sync::digest_for(&view, &integrity)?;
+                let whole = integrity.certifies(&view);
+                let member = view.state.members.contains(&peer_id);
+                let summary = crate::sync::SyncEngine::<S>::summary_for(view, &integrity)?;
+                Ok(Some((local, whole, member, summary)))
+            })
+            .map_err(invalid_data)?;
+        let Some((local, whole, member, summary)) = compared else {
+            return Ok((Vec::new(), None));
+        };
+        // A damaged responder must fall through to the summary path so
+        // the requester can serve what this side cannot resolve.
+        if local != fingerprint.fingerprint || !whole {
+            return Ok((vec![SyncMessage::Summary(summary)], None));
+        }
+        // The compared state itself is what the peer holds, whatever changes until this is
+        // stored; the store checks its branch and the membership again.
+        let evidence = member.then(|| crate::storage::PeerAck {
+            peer_id,
+            topic_id,
+            genesis: summary.genesis,
+            heads: summary.heads,
+            clock: summary.actor_clock,
+        });
+        let reply = crate::sync::SyncFingerprint {
+            topic_id,
+            fingerprint: local,
+        };
+        Ok((vec![SyncMessage::Fingerprint(reply)], evidence))
     }
 
     fn handle_message(
         &self,
         message: SyncMessage,
         remote_peer_id: Option<PeerId>,
+        ahead: &Ahead,
     ) -> io::Result<Vec<SyncMessage>> {
         match message {
-            SyncMessage::Open(open) => {
-                let peer_id = remote_peer_id
-                    .ok_or_else(|| invalid_data("sync open requires authenticated peer context"))?;
-                // Unknown topics return an empty local summary so an inviter can
-                // bootstrap a new member by pushing the signed genesis/history.
-                // The permission and the summary come from one snapshot.
-                let summary = self
-                    .node
-                    .storage()
-                    .read_snapshot(|read| {
-                        if let Some(view) = read.topic_view(&open.topic_id, None)?
-                            && !may_open_topic(&view.state, peer_id)
-                        {
-                            return Ok(None);
-                        }
-                        self.node
-                            .sync_engine()
-                            .summary_in(read, open.topic_id)
-                            .map(Some)
-                    })
-                    .map_err(invalid_data)?;
-                let Some(mut summary) = summary else {
-                    return Ok(Vec::new());
-                };
-                // A topic not held here names what this peer already staged.
-                if summary.genesis.is_none()
-                    && let Some(staged) = self
-                        .node
-                        .staged_topic(peer_id, open.topic_id)
-                        .map_err(invalid_data)?
-                    && let Some(genesis) = staged.genesis
-                {
-                    summary.staged = Some(crate::sync::SyncReceipt {
-                        topic_id: open.topic_id,
-                        genesis,
-                        session: staged.session,
-                        clock: staged.clock,
-                    });
-                }
-                Ok(vec![SyncMessage::Summary(summary)])
-            }
-            SyncMessage::Fingerprint(fingerprint) => {
-                let peer_id = remote_peer_id.ok_or_else(|| {
-                    invalid_data("sync fingerprint requires a preceding SyncOpen with peer_id")
-                })?;
-                let topic_id = fingerprint.topic_id;
-                let compared = self
-                    .node
-                    .storage()
-                    .read_snapshot(|read| {
-                        let Some(view) = read.topic_view(&topic_id, None)? else {
-                            return Ok(None);
-                        };
-                        if !may_open_topic(&view.state, peer_id) {
-                            return Ok(None);
-                        }
-                        // One integrity answer serves the digest, the verdict and the summary.
-                        let integrity = self.node.integrity_in(read, &view)?;
-                        let local = crate::sync::digest_for(&view, &integrity)?;
-                        let whole = integrity.certifies(&view);
-                        let member = view.state.members.contains(&peer_id);
-                        let summary = crate::sync::SyncEngine::<S>::summary_for(view, &integrity)?;
-                        Ok(Some((local, whole, member, summary)))
-                    })
-                    .map_err(invalid_data)?;
-                let Some((local, whole, member, summary)) = compared else {
-                    return Ok(Vec::new());
-                };
-                // A damaged responder must fall through to the summary path so
-                // the requester can serve what this side cannot resolve. The
-                // evidence write re-checks the frontier it certifies.
-                if local == fingerprint.fingerprint
-                    && whole
-                    && (!member
-                        || self
-                            .node
-                            .record_fingerprint(peer_id, topic_id, fingerprint.fingerprint)
-                            .map_err(invalid_data)?)
-                {
-                    if member {
-                        self.reconsider_target(peer_id, topic_id);
-                    }
-                    Ok(vec![SyncMessage::Fingerprint(
-                        crate::sync::SyncFingerprint {
-                            topic_id,
-                            fingerprint: local,
-                        },
-                    )])
-                } else {
-                    Ok(vec![SyncMessage::Summary(summary)])
-                }
-            }
-            SyncMessage::Summary(summary) => {
-                let peer_id = remote_peer_id.ok_or_else(|| {
-                    invalid_data("sync summary requires a preceding SyncOpen with peer_id")
-                })?;
-                self.summary_reply(peer_id, &summary)
-            }
+            SyncMessage::Open(_) | SyncMessage::Fingerprint(_) | SyncMessage::Summary(_) => Err(
+                invalid_data("sync open, fingerprint and summary must be answered by the session"),
+            ),
             SyncMessage::Request(_) => {
                 Err(invalid_data("sync request must be served by the session"))
             }
@@ -3547,7 +3833,7 @@ impl<S: Storage> SharedNet<S> {
                     .map_err(invalid_data)?;
                 let outcome = self
                     .node
-                    .receive_sync_outcome(source_peer, data)
+                    .receive_after(source_peer, data, ahead)
                     .map_err(|mut error| {
                         if let crate::Error::ReceiveCommitted { evictions, .. } = &mut error {
                             self.forward_evictions(std::mem::take(evictions));
@@ -3573,7 +3859,7 @@ impl<S: Storage> SharedNet<S> {
                     }
                 };
                 self.forward_evictions(evictions);
-                if let Err(error) = self.schedule_topic_recheck(data_topic_id) {
+                if let Err(error) = self.schedule_forwards(source_peer, data_topic_id) {
                     tracing::warn!(%data_topic_id, %error, "failed to schedule received topic resync");
                 }
                 Ok(vec![SyncMessage::Ack(ack)])
@@ -3612,6 +3898,18 @@ impl BatchOutcomes {
             settled,
         }
     }
+}
+
+/// The state of a topic that its first messages to a peer describe.
+struct FirstState {
+    fingerprint: [u8; 32],
+    /// What the peer holds if its fingerprint is equal. `None` for a topic that is not whole or
+    /// not shared with the peer.
+    proof: Option<crate::storage::PeerAck>,
+    /// The branch, and this node's actor with its position there.
+    own: Option<(crate::OpId, crate::ActorId, u64)>,
+    /// Whether the peer had proven before that it holds everything this node wrote.
+    confirmed: bool,
 }
 
 /// What the responses to one batch stream settled.
@@ -3953,7 +4251,7 @@ enum ExchangeState {
     /// Invalid data or input without a typed cause.
     Rejected,
     /// The store must be reopened and its commit outcome verified.
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     Reconcile,
 }
 
@@ -3981,17 +4279,17 @@ fn exchange_state(result: std::result::Result<(), &io::Error>, advanced: bool) -
                 | crate::Error::MemoryPressure { .. }
                 | crate::Error::StagingCapacity(_)
                 | crate::Error::EvictionJournalFull => return ExchangeState::Blocked,
-                #[cfg(feature = "fjall")]
+                #[cfg(feature = "database")]
                 crate::Error::StoragePressure(_) | crate::Error::StorageBuffer { .. } => {
                     return ExchangeState::Blocked;
                 }
-                #[cfg(feature = "fjall")]
+                #[cfg(feature = "database")]
                 crate::Error::ReopenRequired(_) => return ExchangeState::Reconcile,
                 crate::Error::Storage(_) | crate::Error::AdmissionConflict => {
                     return ExchangeState::Retryable;
                 }
-                #[cfg(feature = "fjall")]
-                crate::Error::Fjall(_) | crate::Error::StorageProbe(_) => {
+                #[cfg(feature = "database")]
+                crate::Error::Database(_) | crate::Error::StorageProbe(_) => {
                     return ExchangeState::Retryable;
                 }
                 _ => {}
@@ -4026,7 +4324,7 @@ fn attempt_outcome(
         Ok(()) => crate::AttemptOutcome::Complete,
         Err(error) => match exchange_state(Err(error), advanced) {
             ExchangeState::Blocked => crate::AttemptOutcome::Blocked(error.to_string()),
-            #[cfg(feature = "fjall")]
+            #[cfg(feature = "database")]
             ExchangeState::Reconcile => crate::AttemptOutcome::ReopenRequired(error.to_string()),
             _ => crate::AttemptOutcome::Failed(error.to_string()),
         },
@@ -4073,6 +4371,10 @@ fn other(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Erro
 }
 
 #[cfg(test)]
+#[path = "../tests/push.rs"]
+mod push_tests;
+
+#[cfg(test)]
 #[path = "../tests/scheduler.rs"]
 mod scheduler_tests;
 
@@ -4084,6 +4386,8 @@ mod budget_tests;
 mod tests {
     use crate::TopicId;
     use crate::net::iroh::*;
+    #[cfg(feature = "database")]
+    use crate::tests::support::refusal;
 
     #[test]
     fn typed_decisions() {
@@ -4172,7 +4476,7 @@ mod tests {
             (typed(crate::Error::Shared(Arc::new(storage()))), retryable),
             (typed(crate::Error::Shared(Arc::new(capacity()))), never),
         ];
-        #[cfg(feature = "fjall")]
+        #[cfg(feature = "database")]
         let rows = rows.into_iter().chain([
             (typed(crate::Error::StoragePressure("disk".into())), never),
             (
@@ -4182,14 +4486,8 @@ mod tests {
                 }),
                 never,
             ),
-            (
-                typed(crate::Error::ReopenRequired(fjall::Error::Poisoned)),
-                never,
-            ),
-            (
-                typed(crate::Error::Fjall(fjall::Error::Poisoned)),
-                retryable,
-            ),
+            (typed(crate::Error::ReopenRequired(refusal())), never),
+            (typed(crate::Error::Database(refusal())), retryable),
             (
                 typed(crate::Error::StorageProbe(io::Error::other("probe"))),
                 retryable,
@@ -4275,9 +4573,9 @@ mod tests {
                 ExchangeState::Retryable,
             ),
         ];
-        #[cfg(feature = "fjall")]
+        #[cfg(feature = "database")]
         let failures = failures.into_iter().chain([(
-            crate::Error::ReopenRequired(fjall::Error::Poisoned),
+            crate::Error::ReopenRequired(refusal()),
             ExchangeState::Reconcile,
         )]);
         for (index, (error, expected)) in failures.into_iter().enumerate() {
@@ -4307,11 +4605,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fjall")]
+    #[cfg(feature = "database")]
     #[test]
     fn reconciliation_survives_copy() {
         let error = invalid_data(crate::Error::Shared(Arc::new(
-            crate::Error::ReopenRequired(fjall::Error::Poisoned),
+            crate::Error::ReopenRequired(refusal()),
         )));
         let copied = clone_error(&error);
         drop(error);
@@ -5212,11 +5510,10 @@ mod tests {
             .receive_sync_data_from(alice.peer_id(), crate::sync::SyncData { topic_id, ops })
             .unwrap();
 
-        // The older attempt pauses while preparing its fingerprints, at the open's
-        // live state read after the digest's snapshot, so the newer one can read.
+        // The older attempt pauses once it has read its first messages, so the newer one can read.
         let gate = Arc::new(Gate::default());
         let release = gate.releaser();
-        storage.arm_read_after(GatePoint::Topic(topic_id), 1, Arc::clone(&gate));
+        storage.arm_read(GatePoint::Snapshot, Arc::clone(&gate));
         let older = {
             let net = Arc::clone(&bob_net);
             let addr = alice_addr.clone();

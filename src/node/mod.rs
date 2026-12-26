@@ -3,24 +3,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod ahead;
 mod bootstrap;
 mod builder;
 #[cfg(feature = "iroh")]
 mod network;
 mod peers;
+#[cfg(feature = "database")]
+mod staged;
 mod topic;
 
+pub(crate) use ahead::Ahead;
+#[cfg(feature = "iroh")]
+use peers::PeerHealth;
 #[cfg(test)]
 pub(crate) use peers::{PEER_FAILURE_LIMIT, select_sync_peers};
 use peers::{PeerHealthStore, select_sync_targets};
+#[cfg(feature = "database")]
+pub use staged::{PublishedChange, ReceivedData, StagedChange};
 pub use topic::{RawTopic, Topic};
 
 use crate::ActorClock;
 use crate::history::{DagQuery, HistoryCursor, HistoryOrder, ordered};
-use crate::oplog::{Oplog, subset_entries_in, topological_subset_entries};
+use crate::oplog::{BoundEvent, Oplog, subset_entries_in, topological_subset_entries};
 use crate::reducer::{EventRecord, HistoryEntry, HistoryPage};
 use crate::storage::{AdmissionEffects, OpMeta, StagedTopic, SyncObligation, TopicState};
 use crate::storage::{
@@ -71,6 +79,8 @@ pub struct NodeConfig {
     pub signer: Ed25519Signer,
     pub default_write_concern: WriteConcern,
     pub peer_whitelist: Option<BTreeSet<PeerId>>,
+    /// See [`IrokleBuilder::with_author_series`].
+    pub author_series: u32,
 }
 
 impl Default for NodeConfig {
@@ -79,6 +89,7 @@ impl Default for NodeConfig {
             signer: Ed25519Signer::generate(),
             default_write_concern: WriteConcern::Local,
             peer_whitelist: Some(BTreeSet::new()),
+            author_series: 0,
         }
     }
 }
@@ -96,6 +107,10 @@ impl Default for PublishOptions {
     }
 }
 
+/// Admits sync data in place of a node, see [`Irokle::with_receiver`].
+type DataReceiver<S> =
+    dyn Fn(&mut Irokle<S>, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync;
+
 #[derive(Clone)]
 pub struct Irokle<S: Storage = MemoryStorage> {
     oplog: Oplog<S>,
@@ -104,6 +119,8 @@ pub struct Irokle<S: Storage = MemoryStorage> {
     peer_whitelist: Arc<RwLock<Option<BTreeSet<PeerId>>>>,
     peer_health: Arc<PeerHealthStore>,
     bootstraps: Arc<bootstrap::Bootstraps>,
+    /// Shared by all clones, so that the transport's clone finds a receiver that is set later.
+    receiver: Arc<OnceLock<Box<DataReceiver<S>>>>,
     #[cfg(feature = "iroh")]
     net: Option<Arc<crate::net::IrohNet<S>>>,
 }
@@ -121,13 +138,15 @@ impl<S: Storage> Irokle<S> {
     pub fn with_storage(storage: S, config: NodeConfig) -> Result<Self> {
         let oplog = Oplog::with_storage(storage);
         oplog.reconcile_pending_ops()?;
-        let sync = SyncEngine::new(oplog.clone(), config.signer.peer_id());
+        let sync = SyncEngine::new(oplog.clone(), config.signer.peer_id())
+            .with_series(config.author_series);
         let node = Self {
             oplog,
             sync,
             peer_whitelist: Arc::new(RwLock::new(config.peer_whitelist.clone())),
             peer_health: Arc::new(PeerHealthStore::default()),
             bootstraps: Arc::default(),
+            receiver: Arc::default(),
             config,
             #[cfg(feature = "iroh")]
             net: None,
@@ -141,6 +160,26 @@ impl<S: Storage> Irokle<S> {
         self.oplog.storage()
     }
 
+    /// Hands sync data for this node or a clone, also from the transport, to `receive`. It may add
+    /// rows, must ack only committed data and keep no clone. The node it is given admits by itself.
+    /// The first receiver stays. Data from before it, as during `build`, is stored without it.
+    pub fn with_receiver(
+        self,
+        receive: impl Fn(&Self, PeerId, SyncData) -> Result<ReceiveOutcome> + Send + Sync + 'static,
+    ) -> Self {
+        // The transport keeps a clone from before its network was attached.
+        #[cfg(feature = "iroh")]
+        let net = self.net.as_ref().map(Arc::downgrade);
+        let _ = (self.receiver).set(Box::new(move |node: &mut Self, source, data| {
+            #[cfg(feature = "iroh")]
+            if node.net.is_none() {
+                node.net = net.as_ref().and_then(std::sync::Weak::upgrade);
+            }
+            receive(node, source, data)
+        }));
+        self
+    }
+
     /// The oplog this node admits through. Local writes made with it wait for a
     /// topic's turn like received batches, so neither voids the other's commit.
     pub fn oplog(&self) -> &Oplog<S> {
@@ -151,6 +190,17 @@ impl<S: Storage> Irokle<S> {
     pub(crate) fn sync_peers(&self, topic_id: TopicId, state: &TopicState) -> Vec<PeerId> {
         self.peer_health
             .with_view(|health| select_sync_targets(topic_id, self.peer_id(), state, health).peers)
+    }
+
+    /// The peers that `peer` itself syncs `topic_id` with, as far as the policy tells.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn peer_targets(
+        &self,
+        topic_id: TopicId,
+        peer: PeerId,
+        state: &TopicState,
+    ) -> Vec<PeerId> {
+        select_sync_targets(topic_id, peer, state, PeerHealth::empty()).peers
     }
 
     /// Runtime reachability observations, updated from real attempt outcomes by
@@ -166,11 +216,21 @@ impl<S: Storage> Irokle<S> {
         self.config.signer.peer_id()
     }
 
+    /// See [`IrokleBuilder::with_author_series`].
+    pub fn author_series(&self) -> u32 {
+        self.config.author_series
+    }
+
+    /// The actor of the ops this node creates in `topic_id`.
+    pub fn own_actor(&self, topic_id: TopicId) -> ActorId {
+        actor_id_for(topic_id, self.peer_id()).in_series(self.config.author_series)
+    }
+
     pub fn create_topic<E: Event>(&self, mut config: TopicConfig) -> Result<Topic<E, S>> {
         self.validate_concern(&self.config.default_write_concern)?;
         config.initial_peers.insert(self.peer_id());
         let topic_id = self.next_topic_id::<E>()?;
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         let genesis = TopicGenesis {
             event_type_id: E::TYPE_ID.to_owned(),
             initial_peers: config.initial_peers,
@@ -208,7 +268,7 @@ impl<S: Storage> Irokle<S> {
         self.validate_concern(&self.config.default_write_concern)?;
         config.initial_peers.insert(self.peer_id());
         let topic_id = self.next_topic_id::<E>()?;
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         let genesis = TopicGenesis {
             event_type_id: E::TYPE_ID.to_owned(),
             initial_peers: config.initial_peers,
@@ -282,7 +342,7 @@ impl<S: Storage> Irokle<S> {
         if !state.members.contains(&self.peer_id()) {
             return Err(Error::NotTopicMember);
         }
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         Ok(Topic::new(self.clone(), topic_id, actor_id))
     }
 
@@ -304,7 +364,7 @@ impl<S: Storage> Irokle<S> {
         if !state.members.contains(&self.peer_id()) {
             return Err(Error::NotTopicMember);
         }
-        let actor_id = actor_id_for(topic_id, self.peer_id());
+        let actor_id = self.own_actor(topic_id);
         self.publish_control(
             topic_id,
             actor_id,
@@ -510,6 +570,21 @@ impl<S: Storage> Irokle<S> {
         source_peer_id: PeerId,
         data: SyncData,
     ) -> Result<ReceiveOutcome> {
+        self.receive_after(source_peer_id, data, &Ahead::default())
+    }
+
+    /// [`Self::receive_sync_outcome`] for data of a stream that `ahead` was done for.
+    pub(crate) fn receive_after(
+        &self,
+        source_peer_id: PeerId,
+        data: SyncData,
+        ahead: &Ahead,
+    ) -> Result<ReceiveOutcome> {
+        if let Some(receive) = self.receiver.get() {
+            let mut node = self.clone();
+            node.receiver = Arc::default();
+            return receive(&mut node, source_peer_id, data);
+        }
         // Verify each op once up front; staging and the real admission below
         // reuse the result instead of re-running the ed25519 verification.
         for op in &data.ops {
@@ -519,7 +594,7 @@ impl<S: Storage> Irokle<S> {
         }
         let mut verified = BTreeSet::new();
         for op in &data.ops {
-            op.validate()?;
+            ahead.validate(op, self.holds_op(op)?)?;
             verified.insert(op.id);
         }
         let forwarded = std::cell::RefCell::new(BTreeSet::new());
@@ -539,7 +614,7 @@ impl<S: Storage> Irokle<S> {
             Some(&forward),
         );
         for topic_id in forwarded.borrow().iter() {
-            self.recheck_topic(*topic_id, "forwarded replication wake failed");
+            self.wake_forwards(source_peer_id, *topic_id);
         }
         for topic_id in forwarded.borrow().iter() {
             self.note_forwarded(source_peer_id, *topic_id);
@@ -555,6 +630,8 @@ impl<S: Storage> Irokle<S> {
         };
         ack.accepted
             .extend(promoted.intersection(&verified).copied());
+        ack.accepted
+            .extend(ahead.admitted.intersection(&verified).copied());
         if let Err(source) = ack.sign(&self.config.signer) {
             self.resync_committed(source_peer_id, ack.topic_id);
             return Err(Error::ReceiveCommitted {
@@ -567,6 +644,15 @@ impl<S: Storage> Irokle<S> {
             ack: Box::new(ack),
             evictions,
         })
+    }
+
+    /// Whether the store admitted an op under this id. An op ahead of its actor's tip is new, which
+    /// the rows in memory tell.
+    fn holds_op(&self, op: &Op) -> Result<bool> {
+        let body = &op.signed.body;
+        let tip = (self.storage()).actor_tip(&body.topic_id, &body.actor_id)?;
+        Ok(tip.is_some_and(|(seq, _)| seq >= body.actor_seq)
+            && self.storage().get_position(&op.id)?.is_some())
     }
 
     pub fn receive_sync_data_as_local(
@@ -882,6 +968,23 @@ impl<S: Storage> Irokle<S> {
         Ok(())
     }
 
+    /// Appends events of many topics, signed by this node, in one transaction or not at all; see
+    /// [`Oplog::create_events`]. Like that call it schedules no replication.
+    pub fn create_events(&self, events: &[BoundEvent]) -> Result<Vec<Op>> {
+        self.check_actors(events)?;
+        self.oplog.create_events(events, &self.config.signer)
+    }
+
+    /// Refuses events that name another actor than [`Self::own_actor`]. One of an earlier series
+    /// would take a number that a peer may know already.
+    fn check_actors(&self, events: &[BoundEvent]) -> Result<()> {
+        let mut events = events.iter();
+        match events.all(|event| event.actor_id == self.own_actor(event.topic_id)) {
+            true => Ok(()),
+            false => Err(Error::ActorAuthorMismatch),
+        }
+    }
+
     pub(crate) fn publish_event<E: Event>(
         &self,
         topic_id: TopicId,
@@ -1135,7 +1238,10 @@ impl<S: Storage> Irokle<S> {
     ) {
     }
 
+    #[cfg(feature = "database")]
     fn recheck_topic(&self, _topic_id: TopicId, _message: &'static str) {}
+
+    fn wake_forwards(&self, _source: PeerId, _topic_id: TopicId) {}
 
     fn resync_committed(&self, _peer_id: PeerId, _topic_id: TopicId) {}
 
@@ -1146,17 +1252,10 @@ impl<S: Storage> Irokle<S> {
     }
 }
 
-#[cfg(feature = "fjall")]
-impl Irokle<crate::FjallStorage> {
-    pub fn open_fjall(path: impl AsRef<std::path::Path>, config: NodeConfig) -> Result<Self> {
-        Irokle::with_storage(crate::FjallStorage::open(path)?, config)
-    }
-
-    pub fn open_fjall_database(
-        db: fjall::OptimisticTxDatabase,
-        config: NodeConfig,
-    ) -> Result<Self> {
-        Irokle::with_storage(crate::FjallStorage::from_database(db)?, config)
+#[cfg(feature = "database")]
+impl Irokle<crate::DatabaseStorage> {
+    pub fn open_database(db: commonstorage::Database, config: NodeConfig) -> Result<Self> {
+        Irokle::with_storage(crate::DatabaseStorage::from_database(db)?, config)
     }
 }
 

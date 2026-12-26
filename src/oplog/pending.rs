@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::storage::{OpMeta, TopicState};
-use crate::{Error, Op, OpId, Result, TopicPayload, actor_id_for};
+use crate::{Error, Op, OpId, Result, TopicPayload};
 
 use crate::oplog::admission::checked_next;
 use crate::oplog::{BatchOverlay, OpAdmission, Oplog};
@@ -108,7 +108,7 @@ impl<S: crate::oplog::Storage> Oplog<S> {
                 "pending op has too many missing deps".into(),
             ));
         }
-        if body.actor_id != actor_id_for(body.topic_id, body.author) {
+        if !body.actor_id.belongs_to(body.topic_id, body.author) {
             return Err(Error::ActorAuthorMismatch);
         }
         if body.actor_seq == 0 {

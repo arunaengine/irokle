@@ -12,7 +12,9 @@ resolver = "3"
 
 [features]
 default = []
-fjall = ["dep:fjall", "dep:fs4"]
+database = ["dep:commonstorage", "dep:fs4"]
+fjall = ["database", "commonstorage/fjall"]
+sqlite = ["database", "commonstorage/sqlite"]
 iroh = ["dep:iroh", "dep:tokio"]
 
 # Ed25519 verification dominates sync tests in debug builds (~15 ms per op
@@ -33,30 +35,34 @@ opt-level = 3
 [dependencies]
 blake3 = "1.8.9"
 bytes = { version = "1.12.2", features = ["serde"] }
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", optional = true }
 ed25519-dalek = { version = "3.0.0", features = ["serde"] }
-fjall = { version = "3.1.13", optional = true }
 fs4 = { version = "1.1.1", default-features = false, optional = true }
 getrandom = "0.4.4"
 iroh = { version = "1.7.0", optional = true }
 postcard = { version = "1.2.0", features = ["alloc", "use-std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 smallvec = "1.16"
-thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = [
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = [
     "macros",
     "rt",
     "rt-multi-thread",
     "sync",
     "time",
 ], optional = true }
-tracing = "0.1.44"
+tracing = "0.1.45"
 irokle-derive = { path = "irokle-derive", version = "=0.1.0" }
 
 [dev-dependencies]
-ctor = "1.0.14"
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = ["test-hooks"] }
+ctor = "1.0.15"
 futures = "0.3.34"
-patchbay = "0.8.0"
 tempfile = "3.27.0"
+
+# Its network tests use Linux namespaces, and the crate builds nowhere else.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+patchbay = "0.8.0"
 
 [[example]]
 name = "iroh_chat"
@@ -69,8 +75,8 @@ path = "examples/iroh/topic_intro.rs"
 required-features = ["iroh"]
 
 [[example]]
-name = "iroh_fjall_recovery"
-path = "examples/iroh/fjall_recovery.rs"
+name = "iroh_recovery"
+path = "examples/iroh/recovery.rs"
 required-features = ["iroh", "fjall"]
 
 [[example]]

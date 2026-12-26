@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub(super) mod cache;
+mod group;
 mod pending;
 mod provisional;
+mod rows;
+mod staged;
+pub(super) mod statuses;
 mod store;
 
-pub use store::FjallStorage;
+pub(crate) use staged::StagedRows;
+pub use store::DatabaseStorage;
 
 #[cfg(test)]
 pub(crate) use store::Hook;

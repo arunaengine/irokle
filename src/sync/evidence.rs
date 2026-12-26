@@ -2,6 +2,8 @@
 //! Evidence of what peers hold: signed acknowledgements, fingerprint matches,
 //! forwarding obligations and reports.
 
+#[cfg(feature = "iroh")]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::storage::{PeerAck, SnapshotRead, Storage, SyncObligation, TopicState};
@@ -29,6 +31,21 @@ impl<S: Storage> SyncEngine<S> {
         Ok((view.state, heads, view.clock))
     }
 
+    /// An unsigned ack of `peer_id` for everything this store holds of `topic_id` now.
+    #[cfg(feature = "database")]
+    pub(crate) fn ack_received(&self, topic_id: TopicId, peer_id: PeerId) -> Result<SyncAck> {
+        let (state, heads, clock) = self.ack_frontier(&topic_id)?;
+        Ok(SyncAck {
+            topic_id,
+            peer_id,
+            genesis: Some(state.genesis),
+            accepted: BTreeSet::new(),
+            heads,
+            clock,
+            signature: None,
+        })
+    }
+
     /// Store what a valid ack certifies: the ancestry of the heads it names that
     /// this node holds, whatever clock the ack claims beyond them.
     pub fn apply_ack(&self, ack: &SyncAck) -> Result<()> {
@@ -46,7 +63,17 @@ impl<S: Storage> SyncEngine<S> {
     /// Each ack is verified and validated individually so a bad ack does not
     /// block the others. Returns one result per input ack, in order.
     pub fn apply_acks(&self, acks: &[SyncAck]) -> Vec<Result<()>> {
-        let mut results = Vec::with_capacity(acks.len());
+        self.settle_evidence(acks, Vec::new()).0
+    }
+
+    /// [`Self::apply_acks`], with other `proofs` of what peers hold in the same commit. The
+    /// results of the acks come first, then those of the proofs.
+    pub(crate) fn settle_evidence(
+        &self,
+        acks: &[SyncAck],
+        proofs: Vec<PeerAck>,
+    ) -> (Vec<Result<()>>, Vec<Result<()>>) {
+        let mut results = Vec::with_capacity(acks.len() + proofs.len());
         let mut validated = Vec::new();
         let mut peer_acks = Vec::new();
         for (index, ack) in acks.iter().enumerate() {
@@ -60,8 +87,13 @@ impl<S: Storage> SyncEngine<S> {
                 Err(err) => results.push(Err(err)),
             }
         }
+        for proof in proofs {
+            validated.push(results.len());
+            peer_acks.push(proof);
+            results.push(Ok(()));
+        }
         if peer_acks.is_empty() {
-            return results;
+            return (results, Vec::new());
         }
         // One uncertifiable record is reported against its own ack; only a
         // backend failure covering the whole batch fails the rest.
@@ -80,7 +112,8 @@ impl<S: Storage> SyncEngine<S> {
                 }
             }
         }
-        results
+        let proven = results.split_off(acks.len());
+        (results, proven)
     }
 
     pub fn record_peer_synced(&self, peer_id: PeerId, topic_id: TopicId) -> Result<()> {
@@ -109,21 +142,73 @@ impl<S: Storage> SyncEngine<S> {
         topic_id: TopicId,
         fingerprint: [u8; 32],
     ) -> Result<bool> {
+        let matched = self.record_fingerprints(peer_id, [(topic_id, fingerprint)].into());
+        matched.into_values().next().unwrap_or(Ok(false))
+    }
+
+    /// [`Self::record_fingerprint`] for every topic of one exchange, in one commit.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn record_fingerprints(
+        &self,
+        peer_id: PeerId,
+        fingerprints: BTreeMap<TopicId, [u8; 32]>,
+    ) -> BTreeMap<TopicId, Result<bool>> {
+        let mut results = BTreeMap::new();
+        let mut evidence = Vec::new();
+        for (topic_id, fingerprint) in fingerprints {
+            match self.match_fingerprint(peer_id, topic_id, fingerprint) {
+                Ok(Some(proof)) => evidence.push(proof),
+                Ok(None) => drop(results.insert(topic_id, Ok(false))),
+                Err(error) => drop(results.insert(topic_id, Err(error))),
+            }
+        }
+        let topics = evidence.iter().map(|proof| proof.topic_id);
+        let topics = topics.collect::<Vec<_>>();
+        let stored = self.store_evidence(evidence);
+        results.extend((topics.into_iter()).zip(stored.into_iter().map(|one| one.map(|()| true))));
+        results
+    }
+
+    /// Stores proofs of one exchange in one commit, with one result for each. Only a failure of
+    /// the store is shared by all.
+    #[cfg(feature = "iroh")]
+    pub(crate) fn store_evidence(&self, evidence: Vec<PeerAck>) -> Vec<Result<()>> {
+        let count = evidence.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        match self.oplog.storage().apply_peer_acks(evidence) {
+            Ok(stored) => stored.into_iter().map(|one| one.map(drop)).collect(),
+            Err(error) => {
+                let source = std::sync::Arc::new(error);
+                let shared = || Err(Error::Shared(std::sync::Arc::clone(&source)));
+                std::iter::repeat_with(shared).take(count).collect()
+            }
+        }
+    }
+
+    /// What `peer_id` proves by a fingerprint equal to that of this topic now.
+    #[cfg(feature = "iroh")]
+    fn match_fingerprint(
+        &self,
+        peer_id: PeerId,
+        topic_id: TopicId,
+        fingerprint: [u8; 32],
+    ) -> Result<Option<PeerAck>> {
         let (state, heads, clock) = self.ack_frontier(&topic_id)?;
         if !state.members.contains(&peer_id) {
             return Err(Error::NotTopicMember);
         }
         if crate::storage::topic_fingerprint_for(&heads, &clock)? != fingerprint {
-            return Ok(false);
+            return Ok(None);
         }
-        self.oplog.storage().apply_peer_ack(PeerAck {
+        Ok(Some(PeerAck {
             peer_id,
             topic_id,
             genesis: Some(state.genesis),
             heads,
             clock,
-        })?;
-        Ok(true)
+        }))
     }
 
     fn validate_ack(&self, ack: &SyncAck) -> Result<Option<PeerAck>> {
@@ -156,7 +241,7 @@ impl<S: Storage> SyncEngine<S> {
         // Only our own actor is locally bounded: we author all of its ops, so
         // no peer can hold more. Other actors reach a peer through a third
         // member before they reach us, so their entries stay unchecked.
-        let local_actor = actor_id_for(ack.topic_id, self.peer_id);
+        let local_actor = actor_id_for(ack.topic_id, self.peer_id).in_series(self.series);
         let local_seq = view.clock.get(&local_actor);
         let claimed_seq = ack.clock.get(&local_actor);
         if claimed_seq > local_seq {

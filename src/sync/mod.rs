@@ -38,9 +38,10 @@ pub use types::{
 
 const ACK_SIGNING_DOMAIN: &[u8] = b"irokle/sync-ack/2";
 
-/// Wire contract this build speaks. Version 2 bounds the actors a request describes by a
-/// window and names the positions a page needed. Older peers are refused before any message.
-pub const SYNC_PROTOCOL: &str = "irokle/sync/2";
+/// Wire contract this build speaks. In version 3 the first messages bring the sender's new ops and
+/// a fingerprint of the state with them, and a member may write under actors of several series.
+/// Older peers are refused before any message.
+pub const SYNC_PROTOCOL: &str = "irokle/sync/3";
 
 /// Actors a topic may hold before a member's first write is refused. A summary of
 /// up to [`SUMMARY_ACTORS`] fits one frame, which leaves room for concurrent first
@@ -71,8 +72,8 @@ const MAX_PAGE_ACTORS: usize = 4096;
 /// Records one page names as missing, at most.
 pub const MAX_PAGE_MISSING: usize = 256;
 /// Raw and workspace bytes, with one authorization read, that every response charges for its
-/// snapshot, also when a caller opened it. Fjall's two record envelopes stop 1024 bytes short
-/// of the capture limit, which leaves room for this charge and the epoch record.
+/// snapshot, also when a caller opened it. The database's two record envelopes stop 1024 bytes
+/// short of the capture limit, which leaves room for this charge and the epoch record.
 const SNAPSHOT_OPEN_BYTES: usize = 512;
 
 /// A queued range position: generation, actor, sequence, id and range limit.
@@ -102,6 +103,8 @@ pub struct PlannedPage {
 pub struct SyncEngine<S> {
     oplog: Oplog<S>,
     peer_id: PeerId,
+    /// The series of this peer that numbers its new ops.
+    series: u32,
     /// Active actors of one page plan; tests scale it down.
     page_actors: usize,
     /// Wants and hints a request may carry; tests scale it down.
@@ -127,6 +130,7 @@ impl<S: Storage> SyncEngine<S> {
         Self {
             oplog,
             peer_id,
+            series: 0,
             page_actors: MAX_PAGE_ACTORS,
             request_items: MAX_REQUEST_ITEMS,
             page_visits: MAX_PAGE_VISITS,
@@ -136,6 +140,12 @@ impl<S: Storage> SyncEngine<S> {
             ))),
             work: Arc::default(),
         }
+    }
+
+    /// The series in which this peer writes, see [`crate::IrokleBuilder::with_author_series`].
+    pub fn with_series(mut self, series: u32) -> Self {
+        self.series = series;
+        self
     }
 
     fn continuations(&self) -> MutexGuard<'_, Continuations> {

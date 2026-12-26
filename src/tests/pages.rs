@@ -511,7 +511,7 @@ fn window_admits_dependency() {
 #[test]
 fn fjall_dependency_window() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = crate::storage::FjallStorage::open(dir.path()).unwrap();
+    let storage = crate::storage::DatabaseStorage::open(dir.path()).unwrap();
     let source = late_dependency(storage, 4097);
     assert!(page_through(&source, SyncCredit::default()) <= 2);
 }
@@ -635,7 +635,7 @@ fn memory_exact_credit() {
 #[test]
 fn fjall_exact_credit() {
     let dir = tempfile::tempdir().unwrap();
-    exact_credit(crate::storage::FjallStorage::open(dir.path()).unwrap());
+    exact_credit(crate::storage::DatabaseStorage::open(dir.path()).unwrap());
 }
 
 /// Signed chains of `lens.len()` writers on one genesis, each op depending

@@ -87,7 +87,7 @@ operations or the allocation bound of its clock entries, at most one per 33 byte
 | --- | --- | --- | --- |
 | Data | 256 MiB | The largest frame charge of any kind, and twice a largest page with its encoding buffer | 320,864,800 bytes |
 | Results | 256 MiB | The largest frame charge of any kind | 320,864,800 bytes |
-| Session | 128 MiB | Two largest kept messages: one read and a reply as large | 523,653,184 bytes with `fjall`, 458,577,984 without |
+| Session | 128 MiB | Two largest kept messages: one read and a reply as large | 523,653,184 bytes with `database`, 458,577,984 without |
 | Control | 16 MiB | Fixed; frames up to 64 KiB other than data, summaries and receipts | 16 MiB |
 
 Capacities are semaphore permits, not allocated buffers. An idle endpoint admits
@@ -104,7 +104,7 @@ vector and any buffers its messages share; the library charges what it keeps and
 replies. A served stream checks each frame as it arrives, so records admitted
 before a refused frame stay committed and keep their obligations.
 
-Fjall admits each authorization or clock record against a raw envelope just under
+The database store admits each authorization or clock record against a raw envelope just under
 16 MiB before decoding. Its underlying read can allocate an oversized corrupt
 value before returning its length. The envelope bounds admitted records and
 subsequent decoding, not arbitrary backend allocations for unsupported records.

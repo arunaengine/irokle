@@ -386,6 +386,7 @@ async fn peer_process() {
         signer: Ed25519Signer::from_bytes(&[if server { 230 } else { 231 }; 32]),
         default_write_concern: WriteConcern::Local,
         peer_whitelist: None,
+        author_series: 0,
     })
     .unwrap()
     .with_request_items(if case == "ordinary" { 65536 } else { 3 });

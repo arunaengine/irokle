@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use commonstorage::{
+    ByteView, Compression, Database, DatabaseKind, Durability, ErrorKind, Keyspace,
+    KeyspaceOptions, OpenOptions, Readable,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -11,23 +15,31 @@ use crate::{
 };
 
 use crate::storage::MAX_PENDING_MISSING_DEPS as MAX_MISSING_DEPS;
-use crate::storage::fjall::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
-use crate::storage::pressure::{Pressure, Transaction};
+use crate::storage::database::cache::TopicCache;
+use crate::storage::database::group::CommitGroup;
+use crate::storage::database::provisional::{ACTIVATING, ADMITTED_BYTES, Fence};
+use crate::storage::database::staged::{Borrow, Reading};
+use crate::storage::database::statuses::StatusBook;
+use crate::storage::pressure::{Pressure, Reservation, Transaction};
 use crate::storage::{
     AckCommit, AdmissionEffects, AdmittedBatch, CounterSnapshot, MAX_PENDING_EVICTIONS,
-    ObligationTarget, OpMeta, OpPosition, PeerAck, ProvisionalTopic, SnapshotRead, StagingLimits,
-    Storage, StorageCounters, SyncObligation, SyncPeerStatus, SyncStatusUpdate, TopicState,
-    TopicView, ack_commit, ack_covers, ack_reached_op, apply_status_update, branch_matches,
-    ensure_deps_resolvable, journalled_eviction, merged_obligation, merged_peer_ack,
-    new_peer_status, peer_departed, pending_op_bytes, settled_obligation, stored_ack_dominates,
-    topic_fingerprint_for, validate_batch, validate_heads,
+    ObligationTarget, OpHeader, OpMeta, OpPosition, PeerAck, ProvisionalTopic, SnapshotRead,
+    StagingLimits, Storage, StorageCounters, SyncObligation, SyncPeerStatus, SyncStatusUpdate,
+    TopicState, TopicView, ack_commit, ack_covers, ack_reached_op, branch_matches,
+    ensure_deps_resolvable, journalled_eviction, merged_obligation, merged_peer_ack, peer_departed,
+    pending_op_bytes, settled_obligation, stored_ack_dominates, topic_fingerprint_for,
+    validate_batch, validate_heads,
 };
 
 #[derive(Clone)]
-pub struct FjallStorage {
-    pub(super) db: fjall::OptimisticTxDatabase,
-    pub(super) records: fjall::OptimisticTxKeyspace,
-    persist_mode: fjall::PersistMode,
+pub struct DatabaseStorage {
+    pub(super) db: Database,
+    /// What the names of this store's keyspaces begin with; empty in a database of its own.
+    pub(super) prefix: std::sync::Arc<str>,
+    pub(super) records: Keyspace,
+    /// Keyspaces of the provisional namespaces that were opened so far.
+    pub(super) slots: std::sync::Arc<std::sync::Mutex<BTreeMap<u32, Keyspace>>>,
+    durability: Durability,
     pressure: std::sync::Arc<Pressure>,
     pub(super) counters: std::sync::Arc<StorageCounters>,
     pub(super) limits: StagingLimits,
@@ -36,6 +48,14 @@ pub struct FjallStorage {
     pub(super) namespace: Option<Fence>,
     /// Clock nodes loaded or stored recently, shared with every view.
     clocks: std::sync::Arc<crate::clock::store::ClockCache>,
+    /// Rows of busy topics, shared with every facade of the store; `None` for a namespace view.
+    pub(super) cache: Option<std::sync::Arc<TopicCache>>,
+    /// Peer statuses that wait to be stored, shared like `cache`; `None` for a namespace view.
+    pub(super) statuses: Option<std::sync::Arc<StatusBook>>,
+    /// The transaction this store reads through, for a view that decides what is staged there.
+    pub(super) within: Option<std::sync::Arc<Borrow>>,
+    /// Admissions that wait for the disk at the same time, shared with every clone.
+    group: std::sync::Arc<CommitGroup<Vec<AdmittedBatch>>>,
     /// Pauses, failures and commit races a test injects; empty outside tests.
     hooks: TestHooks,
 }
@@ -59,6 +79,10 @@ pub(crate) enum Hook {
     ReleaseSlot,
     /// Before a namespace view's write commits.
     NamespaceCommit,
+    /// Before an admission commits, for its caller alone or for all that wait with it.
+    AdmissionCommit,
+    /// After that commit, before any caller learns of it.
+    AdmissionCommitted,
 }
 
 #[cfg(test)]
@@ -89,20 +113,16 @@ impl TestHooks {
     }
 
     /// Rewrite the conflict key in its own commit, if a test set one.
-    fn race(
-        &self,
-        db: &fjall::OptimisticTxDatabase,
-        records: &fjall::OptimisticTxKeyspace,
-    ) -> Result<()> {
+    fn race(&self, db: &Database, records: &Keyspace) -> Result<()> {
         let Some(key) = self.conflict_key.lock().unwrap().clone() else {
             return Ok(());
         };
-        let mut tx = db.write_tx()?;
-        if let Some(value) = fjall::Readable::get(&tx, records, key.as_slice())? {
+        let mut tx = db.transaction()?;
+        if let Some(value) = Readable::get(&tx, records, key.as_slice())? {
             tx.insert(records, key, value);
         }
-        tx.commit()?
-            .map_err(|_| Error::Storage("racing commit conflicted".into()))
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -123,16 +143,12 @@ impl TestHooks {
     }
 
     #[inline(always)]
-    fn race(
-        &self,
-        _db: &fjall::OptimisticTxDatabase,
-        _records: &fjall::OptimisticTxKeyspace,
-    ) -> Result<()> {
+    fn race(&self, _db: &Database, _records: &Keyspace) -> Result<()> {
         Ok(())
     }
 }
 
-const FJALL_SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 2;
 /// Eviction journal records. No other keyspace begins with `e`, so this is the
 /// whole prefix: unlike `ob`, it cannot be shadowed by a single-letter prefix.
 const EVICTION_PREFIX: &[u8] = b"ev";
@@ -164,7 +180,7 @@ const OBLIGATION_KEY_LEN: usize = 2 + TopicId::LEN + PeerId::LEN + 1;
 const PENDING_OP_PREFIX: &[u8] = b"po";
 /// Destructive data epoch per topic, keyed on `ep<topic id>`. A reset keeps
 /// and advances it.
-const TOPIC_EPOCH_PREFIX: &[u8] = b"ep";
+pub(super) const TOPIC_EPOCH_PREFIX: &[u8] = b"ep";
 /// The durable attempt epoch, one `u64` under exactly this key.
 const ATTEMPT_EPOCH_KEY: &[u8] = b"ae";
 
@@ -195,7 +211,7 @@ struct LegacyPeerStatus {
 }
 
 /// Decode a status record in the current or the earlier layout.
-fn decode_status(bytes: &[u8]) -> Result<SyncPeerStatus> {
+pub(super) fn decode_status(bytes: &[u8]) -> Result<SyncPeerStatus> {
     if let Ok(status) = postcard::from_bytes(bytes) {
         return Ok(status);
     }
@@ -225,40 +241,51 @@ struct LegacyObligation {
     target_clock: ActorClock,
 }
 
-/// Options of a new op record keyspace: LZ4 on every level, since the uncompressed top levels
-/// hold the newest ops. Fjall keeps the options a keyspace was created with.
-pub(super) fn records_options() -> fjall::KeyspaceCreateOptions {
-    fjall::KeyspaceCreateOptions::default().data_block_compression_policy(
-        fjall::config::CompressionPolicy::all(fjall::CompressionType::Lz4),
-    )
+/// Refuses an op that does not follow `tip`, the last op of its actor.
+fn check_append(meta: &OpMeta, tip: Option<(u64, OpId)>) -> Result<()> {
+    let expected = match tip {
+        Some((seq, _)) => seq.checked_add(1).ok_or(Error::InvalidOpId)?,
+        None => 1,
+    };
+    if meta.actor_seq != expected {
+        return Err(Error::ActorSeqGap {
+            expected,
+            actual: meta.actor_seq,
+        });
+    }
+    if meta.actor_prev != tip.map(|(_, id)| id) {
+        return Err(Error::ActorPrevMismatch);
+    }
+    Ok(())
 }
 
-impl FjallStorage {
+/// Options of a new op record keyspace: compressed on every level, since the uncompressed top
+/// levels hold the newest ops. A stored keyspace keeps the options it was created with.
+pub(super) fn records_options() -> KeyspaceOptions {
+    KeyspaceOptions::default().compression(Compression::Always)
+}
+
+impl DatabaseStorage {
+    /// Open the database the folder holds, or create one of the default kind.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_persist_mode(path, fjall::PersistMode::SyncAll)
+        Self::open_durability(path, Durability::SyncAll)
     }
 
-    /// Open Fjall storage with an explicit transaction persist mode: `SyncAll` syncs every
-    /// transaction, and `Buffer` skips that fsync for callers with their own durability boundary.
-    pub fn open_with_persist_mode(
-        path: impl AsRef<Path>,
-        persist_mode: fjall::PersistMode,
-    ) -> Result<Self> {
-        let db = fjall::OptimisticTxDatabase::builder(path).open()?;
-        Self::from_database_with_persist_mode(db, persist_mode)
+    /// Open storage with an explicit transaction durability: `SyncAll` syncs every transaction
+    /// but those of peer acks, statuses and buffered ops, and `Buffer` skips that fsync for
+    /// callers with their own durability boundary.
+    pub fn open_durability(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
+        Self::from_database_durability(open_folder(path.as_ref())?, durability)
     }
 
-    pub fn from_database(db: fjall::OptimisticTxDatabase) -> Result<Self> {
-        Self::from_database_with_persist_mode(db, fjall::PersistMode::SyncAll)
+    pub fn from_database(db: Database) -> Result<Self> {
+        Self::from_database_durability(db, Durability::SyncAll)
     }
 
-    /// Build Fjall storage from an existing database with an explicit
-    /// transaction persist mode.
-    pub fn from_database_with_persist_mode(
-        db: fjall::OptimisticTxDatabase,
-        persist_mode: fjall::PersistMode,
-    ) -> Result<Self> {
-        Self::from_database_policy(db, persist_mode, None)
+    /// Build storage from an existing database with an explicit
+    /// transaction durability.
+    pub fn from_database_durability(db: Database, durability: Durability) -> Result<Self> {
+        Self::from_database_policy(db, "", durability, None)
     }
 
     /// Install pressure admission before creating or migrating Irokle records.
@@ -266,37 +293,58 @@ impl FjallStorage {
         path: impl AsRef<Path>,
         pressure: crate::storage::StoragePressure,
     ) -> Result<Self> {
-        let db = fjall::OptimisticTxDatabase::builder(path).open()?;
-        Self::from_database_policy(db, fjall::PersistMode::SyncAll, Some(pressure))
+        let db = open_folder(path.as_ref())?;
+        Self::from_database_policy(db, "", Durability::SyncAll, Some(pressure))
     }
 
     /// Use caller-managed database allocation with pressure admission during migration.
     pub fn from_database_pressure(
-        db: fjall::OptimisticTxDatabase,
+        db: Database,
         pressure: crate::storage::StoragePressure,
     ) -> Result<Self> {
-        Self::from_database_policy(db, fjall::PersistMode::SyncAll, Some(pressure))
+        Self::from_database_policy(db, "", Durability::SyncAll, Some(pressure))
+    }
+
+    /// Opens the store in a database whose owner keeps other rows there too. The names of its
+    /// keyspaces begin with `prefix`, and `durability` is what the owner asks of its commits;
+    /// records that are learned again still wait for no sync. The database needs transactions.
+    pub fn open_shared(
+        db: Database,
+        prefix: &str,
+        durability: Durability,
+        pressure: crate::storage::StoragePressure,
+    ) -> Result<Self> {
+        Self::from_database_policy(db, prefix, durability, Some(pressure))
     }
 
     fn from_database_policy(
-        db: fjall::OptimisticTxDatabase,
-        persist_mode: fjall::PersistMode,
+        db: Database,
+        prefix: &str,
+        durability: Durability,
         policy: Option<crate::storage::StoragePressure>,
     ) -> Result<Self> {
-        let records = db.keyspace("records", records_options)?;
-        let pressure = Pressure::shared(records.path())?;
+        let records = db.keyspace(&format!("{prefix}records"), records_options())?;
+        let pressure = Pressure::shared(&db)?;
+        let cache = Some(TopicCache::shared(db.id(), records.name()));
+        let statuses = Some(StatusBook::shared(&db, &records));
         if let Some(policy) = policy {
             pressure.configure(policy)?;
         }
         let storage = Self {
+            prefix: prefix.into(),
             records,
+            slots: Default::default(),
             pressure,
             db,
-            persist_mode,
+            durability,
             counters: Default::default(),
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            cache,
+            statuses,
+            within: None,
+            group: Default::default(),
             hooks: TestHooks::default(),
         };
         storage.ensure_schema_version()?;
@@ -310,21 +358,33 @@ impl FjallStorage {
     }
 
     /// This store over the keyspace of a provisional namespace, fenced by `fence`.
-    pub(super) fn namespace_view(
-        &self,
-        records: fjall::OptimisticTxKeyspace,
-        fence: Fence,
-    ) -> Self {
+    pub(super) fn namespace_view(&self, records: Keyspace, fence: Fence) -> Self {
         Self {
             db: self.db.clone(),
+            prefix: self.prefix.clone(),
             records,
-            persist_mode: self.persist_mode,
+            slots: self.slots.clone(),
+            durability: self.durability,
             pressure: std::sync::Arc::clone(&self.pressure),
             counters: std::sync::Arc::clone(&self.counters),
             limits: self.limits,
             namespace: Some(fence),
             clocks: std::sync::Arc::clone(&self.clocks),
+            cache: None,
+            statuses: None,
+            within: None,
+            group: Default::default(),
             hooks: self.hooks.view(),
+        }
+    }
+
+    /// This store without anything held in memory, reading in `within` if that is given.
+    pub(super) fn reading(&self, within: Option<std::sync::Arc<Borrow>>) -> Self {
+        Self {
+            cache: None,
+            within,
+            statuses: None,
+            ..self.clone()
         }
     }
 
@@ -340,8 +400,11 @@ impl FjallStorage {
 
     /// A read snapshot. A namespace view first checks in it that its session
     /// is still registered.
-    pub(super) fn snapshot(&self) -> Result<fjall::Snapshot> {
-        let snapshot = self.db.read_tx();
+    pub(super) fn snapshot(&self) -> Result<Reading> {
+        let snapshot = match &self.within {
+            Some(tx) => Reading::Within(std::sync::Arc::clone(tx)),
+            None => Reading::Latest(self.db.snapshot()),
+        };
         if let Some(fence) = &self.namespace {
             Self::check_fence(&snapshot, fence)?;
         }
@@ -359,9 +422,21 @@ impl FjallStorage {
     /// Whether records of `topic_id` are visible. The main store shows a topic
     /// only once its state is installed, so copies of an unfinished activation
     /// stay hidden.
-    fn shown(&self, tx: &impl fjall::Readable, topic_id: &TopicId) -> Result<bool> {
-        Ok(self.namespace.is_some()
-            || fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"ts", topic_id))?)
+    fn shown(&self, (stamp, tx): (u64, &impl Readable), topic_id: &TopicId) -> Result<bool> {
+        let stored = || {
+            let key = Self::key_id(b"ts", topic_id);
+            Ok(Readable::contains_key(tx, &self.records, key)?)
+        };
+        if let Some(lent) = &self.within {
+            return lent.shows(topic_id, stored);
+        }
+        Ok(self.namespace.is_some() || self.rows_at((stamp, tx), topic_id)?.is_some() || stored()?)
+    }
+
+    /// The held position and observed clock of a current head.
+    fn held_head(&self, id: &OpId) -> Option<(OpHeader, ActorClock)> {
+        let cache = self.cache.as_ref()?;
+        cache.head(id, cache.mark())
     }
 
     /// Work this store and its clones performed so far.
@@ -375,13 +450,14 @@ impl FjallStorage {
         self.clocks.bytes()
     }
 
+    /// Modeled bytes of the topic rows held in memory for this store and its other facades.
+    pub fn topic_cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |cache| cache.bytes())
+    }
+
     /// Flush buffered transactions with the requested durability.
-    pub fn persist(&self, persist_mode: fjall::PersistMode) -> Result<()> {
-        self.db.persist(persist_mode).map_err(|error| {
-            self.pressure.uncertain();
-            Error::ReopenRequired(error)
-        })?;
-        Ok(())
+    pub fn persist(&self, durability: Durability) -> Result<()> {
+        (self.db.sync(durability)).map_err(|error| self.pressure.failed_write(error))
     }
 
     fn ensure_schema_version(&self) -> Result<()> {
@@ -392,19 +468,19 @@ impl FjallStorage {
     /// metadata rewrite, as a crash between two of them would.
     fn upgrade_schema(&self, steps: usize) -> Result<()> {
         match self.get::<u32>(SCHEMA_VERSION_KEY)? {
-            Some(FJALL_SCHEMA_VERSION) => self.finish_clock_migration(steps),
+            Some(SCHEMA_VERSION) => self.finish_clock_migration(steps),
             Some(1) => {
                 let mut steps = steps;
                 self.migrate_schema_two(&mut steps)?;
-                if self.get::<u32>(SCHEMA_VERSION_KEY)? != Some(FJALL_SCHEMA_VERSION) {
+                if self.get::<u32>(SCHEMA_VERSION_KEY)? != Some(SCHEMA_VERSION) {
                     return Ok(());
                 }
                 self.finish_clock_migration(steps)
             }
             Some(version) => Err(Error::Storage(format!(
-                "unsupported fjall schema version {version}"
+                "unsupported schema version {version}"
             ))),
-            None => self.put(SCHEMA_VERSION_KEY, &FJALL_SCHEMA_VERSION),
+            None => self.put(SCHEMA_VERSION_KEY, &SCHEMA_VERSION),
         }
     }
 
@@ -468,20 +544,20 @@ impl FjallStorage {
             CLOCK_MIGRATION,
             &ClockMigration::default(),
         )?;
-        Self::tx_put(tx, &self.records, SCHEMA_VERSION_KEY, &FJALL_SCHEMA_VERSION)?;
+        Self::tx_put(tx, &self.records, SCHEMA_VERSION_KEY, &SCHEMA_VERSION)?;
         Ok(false)
     }
 
     /// Up to `limit` records under `prefix` accepted by `keep`, and whether that was all.
     fn tx_legacy_items(
         tx: &Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         prefix: &[u8],
         limit: usize,
         keep: impl Fn(&[u8]) -> bool,
     ) -> Result<(RawRecords, bool)> {
         let mut items = Vec::new();
-        for item in fjall::Readable::prefix(tx, records, prefix) {
+        for item in Readable::prefix(tx, records, prefix) {
             let (key, value) = item.into_inner()?;
             if !keep(key.as_ref()) {
                 continue;
@@ -578,8 +654,8 @@ impl FjallStorage {
             let (source_peer, op, meta) = postcard::from_bytes::<(PeerId, Op, OpMeta)>(&value)?;
             let mut missing = BTreeSet::new();
             for dep in meta.missing_deps {
-                if !fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"o", &dep))?
-                    || !fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"m", &dep))?
+                if !Readable::contains_key(tx, &self.records, Self::key_id(b"o", &dep))?
+                    || !Readable::contains_key(tx, &self.records, Self::key_id(b"m", &dep))?
                 {
                     missing.insert(dep);
                 }
@@ -634,7 +710,7 @@ impl FjallStorage {
         let mut entries = 0;
         let mut last = None;
         let mut ended = true;
-        for item in fjall::Readable::range::<Vec<u8>, _>(
+        for item in Readable::range::<Vec<u8>, _>(
             tx,
             &self.records,
             (start, std::ops::Bound::Excluded(b"n".to_vec())),
@@ -668,27 +744,35 @@ impl FjallStorage {
     }
 
     /// Open a store, stopping its schema 2 upgrade after `steps` steps.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn open_interrupted(path: impl AsRef<Path>, steps: usize) -> Result<()> {
-        let db = fjall::OptimisticTxDatabase::builder(path.as_ref()).open()?;
-        let records = db.keyspace("records", records_options)?;
-        let pressure = Pressure::shared(records.path())?;
+        let db = open_folder(path.as_ref())?;
+        let records = db.keyspace("records", records_options())?;
+        let pressure = Pressure::shared(&db)?;
+        let cache = Some(TopicCache::shared(db.id(), records.name()));
+        let statuses = Some(StatusBook::shared(&db, &records));
         let storage = Self {
+            prefix: "".into(),
             records,
+            slots: Default::default(),
             pressure,
             db,
-            persist_mode: fjall::PersistMode::SyncAll,
+            durability: Durability::SyncAll,
             counters: Default::default(),
             limits: StagingLimits::DISK,
             namespace: None,
             clocks: Default::default(),
+            cache,
+            statuses,
+            within: None,
+            group: Default::default(),
             hooks: TestHooks::default(),
         };
         storage.upgrade_schema(steps)
     }
 
     /// Whether a schema 2 upgrade still has steps left.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn migrating(&self) -> Result<bool> {
         Ok(self.get::<ClockMigration>(CLOCK_MIGRATION)?.is_some())
     }
@@ -702,47 +786,91 @@ impl FjallStorage {
     /// Reservations and backend measurements, including hidden copies and journal data.
     pub fn storage_usage(&self) -> Result<crate::storage::StorageUsage> {
         let mut usage = self.pressure.usage()?;
-        usage.database_bytes = self.db.inner().disk_space()?;
-        usage.journal_bytes = self.db.inner().journal_disk_space()?;
-        usage.write_buffer_bytes = self.db.inner().write_buffer_size();
+        usage.database_bytes = self.db.disk_bytes()?;
+        usage.journal_bytes = self.db.journal_bytes()?;
+        usage.write_buffer_bytes = self.db.buffer_bytes();
         usage.clock_cache_bytes = self.clock_cache_bytes() as u64;
         Ok(usage)
     }
 
-    fn begin_write(&self, recovery: bool) -> Result<Transaction> {
-        let reservation = self.pressure.begin(recovery, || {
-            Ok((
-                self.db.inner().disk_space()?,
-                self.db.inner().write_buffer_size(),
-            ))
-        })?;
+    /// The database this store lives in, for transactions that rows of the caller join.
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Bytes on disk of this store's rows alone, as far as the database can tell them apart.
+    fn own_bytes(&self) -> u64 {
+        let slots = (self.slots.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = slots.values().map(Keyspace::disk_bytes);
+        slots.fold(self.records.disk_bytes(), u64::saturating_add)
+    }
+
+    /// How durable this store asks a commit with an admission to be.
+    pub(crate) fn admission_durability(&self) -> Durability {
+        self.durability
+    }
+
+    /// Reserves room for the buffers and the growth of one write transaction.
+    pub(super) fn reserve(&self, recovery: bool) -> Result<Reservation> {
+        self.pressure.begin(recovery, || {
+            // Compaction may rewrite all rows of a keyspace. Rows changed in place only grow the
+            // log. In a shared database the owner looks after the room for its other rows.
+            let growth = match self.db.strengths().deletes_in_place {
+                true => self.db.journal_bytes()?,
+                false if self.prefix.is_empty() => self.db.disk_bytes()?,
+                false => self.own_bytes(),
+            };
+            Ok((growth, self.db.buffer_bytes()))
+        })
+    }
+
+    fn begin_write(&self, recovery: bool, durability: Durability) -> Result<Transaction<'static>> {
+        if self.within.is_some() {
+            return Err(Error::Storage("a view of a transaction only reads".into()));
+        }
+        let reservation = self.reserve(recovery)?;
         let inner = self
             .db
-            .write_tx()
-            .map_err(Error::ReopenRequired)?
-            .durability(Some(self.persist_mode));
-        Ok(Transaction::new(inner, reservation))
+            .transaction()
+            .map_err(|error| match error.kind() {
+                ErrorKind::Refused => Error::ReopenRequired(error),
+                _ => Error::Database(error),
+            })?
+            .durability(durability);
+        let tx = Transaction::new(inner, reservation, self.cache.clone());
+        Ok(tx.with_statuses(self.statuses.clone()))
     }
 
     pub(super) fn transaction<R>(&self, f: impl FnMut(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.transaction_kind(true, f)
+        self.transaction_kind(true, self.durability, f)
     }
 
     pub(super) fn transaction_bulk<R>(
         &self,
         f: impl FnMut(&mut Transaction) -> Result<R>,
     ) -> Result<R> {
-        self.transaction_kind(false, f)
+        self.transaction_kind(false, self.durability, f)
+    }
+
+    /// Commits records that peers or later calls bring back: acks, statuses and buffered ops.
+    /// They reach the disk with the next synced commit. A power loss before it may take the
+    /// newest of them, but never an op, since commits survive in their order.
+    pub(super) fn transaction_relearned<R>(
+        &self,
+        f: impl FnMut(&mut Transaction) -> Result<R>,
+    ) -> Result<R> {
+        self.transaction_kind(true, Durability::Buffer, f)
     }
 
     fn transaction_kind<R>(
         &self,
         recovery: bool,
+        durability: Durability,
         mut f: impl FnMut(&mut Transaction) -> Result<R>,
     ) -> Result<R> {
         for _ in 0..64 {
             self.counters.count_attempt();
-            let mut tx = self.begin_write(recovery)?;
+            let mut tx = self.begin_write(recovery, durability)?;
             let result = match &self.namespace {
                 Some(fence) => {
                     Self::tx_fence_write(&tx, fence)?;
@@ -751,11 +879,15 @@ impl FjallStorage {
                     self.hook(Hook::NamespaceCommit)?;
                     result
                 }
-                None => f(&mut tx)?,
+                None => {
+                    let result = f(&mut tx)?;
+                    self.tx_add_statuses(&mut tx);
+                    result
+                }
             };
             match tx.commit()? {
-                Ok(()) => return Ok(result),
-                Err(_) => continue,
+                true => return Ok(result),
+                false => continue,
             }
         }
         Err(Error::AdmissionConflict)
@@ -765,7 +897,7 @@ impl FjallStorage {
     /// admission writes whose caller owns the whole retry budget.
     fn transaction_once<R>(&self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
         self.counters.count_attempt();
-        let mut tx = self.begin_write(false)?;
+        let mut tx = self.begin_write(false, self.durability)?;
         let result = match &self.namespace {
             Some(fence) => {
                 Self::tx_fence_write(&tx, fence)?;
@@ -774,13 +906,23 @@ impl FjallStorage {
                 self.hook(Hook::NamespaceCommit)?;
                 result
             }
-            None => f(&mut tx)?,
+            None => {
+                let result = f(&mut tx)?;
+                self.tx_add_statuses(&mut tx);
+                result
+            }
         };
         self.hooks.race(&self.db, &self.records)?;
         match tx.commit()? {
-            Ok(()) => Ok(result),
-            Err(_) => Err(Error::AdmissionConflict),
+            true => Ok(result),
+            false => Err(Error::AdmissionConflict),
         }
+    }
+
+    /// Admissions that wait for another one's commit now.
+    #[cfg(test)]
+    pub(crate) fn waiting_admissions(&self) -> usize {
+        self.group.waiting()
     }
 
     /// Make every later single-attempt transaction that reads `topic_id`'s
@@ -806,7 +948,7 @@ impl FjallStorage {
 
     pub(super) fn tx_put<T: Serialize>(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
         value: &T,
     ) -> Result<()> {
@@ -814,19 +956,19 @@ impl FjallStorage {
     }
 
     pub(super) fn tx_get<T: for<'de> Deserialize<'de>>(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         key: impl AsRef<[u8]>,
     ) -> Result<Option<T>> {
-        Ok(fjall::Readable::get(tx, records, key.as_ref())?
+        Ok(Readable::get(tx, records, key.as_ref())?
             .map(|v| postcard::from_bytes(v.as_ref()))
             .transpose()?)
     }
 
     /// Outstanding journal records, counted no further than the cap the caller
     /// compares against.
-    fn tx_eviction_count(tx: &Transaction, records: &fjall::OptimisticTxKeyspace) -> usize {
-        fjall::Readable::prefix(tx, records, EVICTION_PREFIX)
+    fn tx_eviction_count(tx: &Transaction, records: &Keyspace) -> usize {
+        Readable::prefix(tx, records, EVICTION_PREFIX)
             .take(MAX_PENDING_EVICTIONS)
             .count()
     }
@@ -843,23 +985,28 @@ impl FjallStorage {
     /// One key per kind: an ordinary target coalesces into the clock record
     /// and explicit repair wants into the repair record.
     fn obligation_key(obligation: &SyncObligation) -> Vec<u8> {
-        let kind = match obligation.target {
-            ObligationTarget::Clock(_) => b'c',
-            ObligationTarget::Repair(_) => b'r',
-        };
-        let mut key = Self::obligation_prefix(&obligation.topic_id, &obligation.peer_id);
-        key.push(kind);
-        key
+        let [clock, repair] = Self::obligation_keys(&obligation.topic_id, &obligation.peer_id);
+        match obligation.target {
+            ObligationTarget::Clock(_) => clock,
+            ObligationTarget::Repair(_) => repair,
+        }
+    }
+
+    /// Every key an obligation of the peer can have, the clock record first. Reading both is
+    /// cheaper than a scan, which passes all older versions of rows that change this often.
+    fn obligation_keys(topic_id: &TopicId, peer_id: &PeerId) -> [Vec<u8>; 2] {
+        let prefix = Self::obligation_prefix(topic_id, peer_id);
+        [b"c", b"r"].map(|kind| [prefix.as_slice(), kind].concat())
     }
 
     /// Delete every key under `prefix` and report how many there were.
     pub(super) fn tx_remove_prefix(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         prefix: &[u8],
     ) -> Result<usize> {
         let mut keys = Vec::new();
-        for item in fjall::Readable::prefix(tx, records, prefix) {
+        for item in Readable::prefix(tx, records, prefix) {
             keys.push(item.key()?.to_vec());
         }
         let removed = keys.len();
@@ -872,12 +1019,12 @@ impl FjallStorage {
     /// Removes up to `limit` keys under `prefix`.
     pub(super) fn tx_remove_some(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         prefix: &[u8],
         limit: usize,
     ) -> Result<usize> {
         let mut keys = Vec::new();
-        for item in fjall::Readable::prefix(tx, records, prefix).take(limit) {
+        for item in Readable::prefix(tx, records, prefix).take(limit) {
             keys.push(item.key()?.to_vec());
         }
         for key in &keys {
@@ -888,7 +1035,7 @@ impl FjallStorage {
 
     pub(super) fn tx_put_obligation(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         obligation: &SyncObligation,
     ) -> Result<()> {
         if obligation.is_empty() {
@@ -909,7 +1056,7 @@ impl FjallStorage {
         &self,
         key: impl AsRef<[u8]>,
     ) -> Result<Option<T>> {
-        Ok(fjall::Readable::get(&self.snapshot()?, &self.records, key)?
+        Ok(Readable::get(&self.snapshot()?, &self.records, key)?
             .map(|v| postcard::from_bytes(v.as_ref()))
             .transpose()?)
     }
@@ -919,7 +1066,7 @@ impl FjallStorage {
     /// which a batch records without abandoning the other acks.
     fn tx_ack_commit(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         ack: &PeerAck,
     ) -> Result<Result<AckCommit>> {
         let state: Option<TopicState> =
@@ -929,7 +1076,7 @@ impl FjallStorage {
 
     fn tx_apply_ack(
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         ack: &PeerAck,
         commit: AckCommit,
     ) -> Result<usize> {
@@ -955,13 +1102,80 @@ impl FjallStorage {
     fn id_from_key(key: &[u8], offset: usize) -> Result<OpId> {
         let bytes = key
             .get(offset..offset + OpId::LEN)
-            .ok_or_else(|| Error::Storage("corrupt fjall op id index key".into()))?;
+            .ok_or_else(|| Error::Storage("corrupt op id index key".into()))?;
         let mut out = [0_u8; OpId::LEN];
         out.copy_from_slice(bytes);
         Ok(OpId::from_bytes(out))
     }
 
-    fn tx_admit_batch(&self, tx: &mut Transaction, batch: &AdmittedBatch) -> Result<()> {
+    /// Admits the batches of one caller, all or none, in one commit with the callers that wait
+    /// for the disk at the same time. Each caller returns only after that commit is on disk.
+    fn admit_grouped(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        let mut bytes = 0;
+        for (op, _) in batches.iter().flat_map(|batch| &batch.entries) {
+            bytes += pending_op_bytes(op)? as u64;
+        }
+        self.group
+            .run(batches, bytes, |members| self.answer_members(members))
+    }
+
+    /// Commits `members` together and answers each in order. A member that cannot join leaves
+    /// the others their commit, and only an unknown outcome is an answer for all of them.
+    fn answer_members(&self, members: &[Vec<AdmittedBatch>]) -> Vec<Result<()>> {
+        let mut answers = BTreeMap::new();
+        let mut alone = Vec::new();
+        let mut conflicted = false;
+        let mut joined = members.iter().enumerate().collect::<Vec<_>>();
+        while joined.len() > 1 {
+            match self.admit_members(&joined) {
+                Ok(()) => answers.extend(joined.drain(..).map(|(index, _)| (index, Ok(())))),
+                // The others may hold the reservation this one is missing.
+                Err((Some(index), Error::StoragePressure(_) | Error::StorageBuffer { .. })) => {
+                    alone.extend(joined.extract_if(.., |(member, _)| *member == index));
+                }
+                Err((Some(index), error)) => {
+                    joined.retain(|(member, _)| *member != index);
+                    answers.insert(index, Err(error));
+                }
+                Err((None, error @ Error::ReopenRequired(_))) => {
+                    let shared = std::sync::Arc::new(error);
+                    let answer = |(index, _)| (index, Err(Error::Shared(shared.clone())));
+                    answers.extend(joined.drain(..).map(answer));
+                }
+                // On a new snapshot the member that lost its topic fails its own check.
+                Err((None, Error::AdmissionConflict)) if !conflicted => conflicted = true,
+                Err((None, _)) => alone.append(&mut joined),
+            }
+        }
+        for (index, batches) in alone.into_iter().chain(joined) {
+            let answer = self.admit_members(&[(index, batches)]);
+            answers.insert(index, answer.map_err(|(_, error)| error));
+        }
+        answers.into_values().collect()
+    }
+
+    /// Admits `members` in one transaction or none of them. An error names the member it came
+    /// from, or nobody if starting or committing the transaction failed.
+    fn admit_members(
+        &self,
+        members: &[(usize, &Vec<AdmittedBatch>)],
+    ) -> Result<(), (Option<usize>, Error)> {
+        let mut failed = None;
+        let admitted = self.transaction_once(|tx| {
+            for (index, batches) in members {
+                for batch in *batches {
+                    self.tx_admit_batch(tx, batch)
+                        .inspect_err(|_| failed = Some(*index))?;
+                }
+            }
+            self.hook(Hook::AdmissionCommit)
+        });
+        admitted
+            .and_then(|()| self.hook(Hook::AdmissionCommitted))
+            .map_err(|error| (failed, error))
+    }
+
+    pub(crate) fn tx_admit_batch(&self, tx: &mut Transaction, batch: &AdmittedBatch) -> Result<()> {
         validate_batch(batch)?;
         let AdmittedBatch {
             topic_id,
@@ -974,38 +1188,70 @@ impl FjallStorage {
         } = batch;
         let topic_id = *topic_id;
         {
-            let current_heads: BTreeSet<OpId> =
-                Self::tx_get(tx, &self.records, Self::key_id(b"h", &topic_id))?.unwrap_or_default();
-            if current_heads != *expected_heads {
-                return Err(Error::AdmissionConflict);
-            }
-            let current_topic_state: Option<TopicState> =
-                Self::tx_get::<TopicState>(tx, &self.records, Self::key_id(b"ts", &topic_id))?.map(
-                    |mut state| {
-                        state.heads = current_heads.clone();
-                        state
-                    },
-                );
-            if current_topic_state.as_ref() != expected_topic_state.as_ref() {
+            // In a transaction of the caller the held rows decide nothing. They only become what
+            // memory holds after the commit, if they are of the state that was read.
+            let held = self.tx_rows(tx, &topic_id)?;
+            let (rows, base) = match tx.is_lent() {
+                true => (None, held),
+                false => (held, None),
+            };
+            let read_state = match &rows {
+                Some(_) => None,
+                None => {
+                    let heads: BTreeSet<OpId> =
+                        Self::tx_get(tx, &self.records, Self::key_id(b"h", &topic_id))?
+                            .unwrap_or_default();
+                    if heads != *expected_heads {
+                        return Err(Error::AdmissionConflict);
+                    }
+                    Self::tx_get(tx, &self.records, Self::key_id(b"ts", &topic_id))?
+                        .map(|state: TopicState| TopicState { heads, ..state })
+                }
+            };
+            let current_state = rows
+                .as_ref()
+                .map(|rows| &rows.state)
+                .or(read_state.as_ref());
+            if current_state != expected_topic_state.as_ref()
+                || current_state.is_some_and(|state| state.heads != *expected_heads)
+            {
                 return Err(Error::AdmissionConflict);
             }
             // A fresh topic whose activation began holds copies of that history.
             if expected_topic_state.is_none()
-                && fjall::Readable::contains_key(
-                    tx,
-                    &self.records,
-                    Self::key_id(ACTIVATING, &topic_id),
-                )?
+                && Readable::contains_key(tx, &self.records, Self::key_id(ACTIVATING, &topic_id))?
             {
                 return Err(Error::AdmissionConflict);
             }
 
+            let stored_tip = |tx: &Transaction, actor_id: &ActorId| match &rows {
+                Some(rows) => Ok(rows.tips.get(actor_id).copied()),
+                None => Self::tx_get::<(u64, OpId)>(
+                    tx,
+                    &self.records,
+                    [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat(),
+                ),
+            };
+            let pool_empty = self.tx_pool_empty(tx)?;
             let mut actor_tips = BTreeMap::new();
             let mut new_entries = Vec::new();
             let mut accounted_entries = BTreeSet::new();
             for (op, meta) in entries {
                 if meta.topic_id != topic_id {
                     return Err(Error::TopicMismatch);
+                }
+                let tip = match actor_tips.get(&meta.actor_id) {
+                    Some(tip) => Some(*tip),
+                    None => stored_tip(tx, &meta.actor_id)?,
+                };
+                // Every admitted op is at or below the tip of its actor. In a topic without
+                // state an unfinished activation may have left records above it.
+                let above = tip.is_none_or(|(seq, _)| seq < meta.actor_seq);
+                if expected_topic_state.is_some() && above {
+                    check_append(meta, tip)?;
+                    actor_tips.insert(meta.actor_id, (meta.actor_seq, op.id));
+                    new_entries.push((op, meta));
+                    continue;
                 }
                 let has_op =
                     match Self::tx_get::<Op>(tx, &self.records, Self::key_id(b"o", &op.id))? {
@@ -1016,7 +1262,7 @@ impl FjallStorage {
                         None => false,
                     };
                 let has_meta =
-                    fjall::Readable::contains_key(tx, &self.records, Self::key_id(b"m", &op.id))?;
+                    Readable::contains_key(tx, &self.records, Self::key_id(b"m", &op.id))?;
                 if has_op && has_meta {
                     accounted_entries.insert(op.id);
                     continue;
@@ -1037,83 +1283,39 @@ impl FjallStorage {
                 {
                     return Err(Error::ActorFork);
                 }
-                let has_children = fjall::Readable::prefix(
+                let has_children = Readable::prefix(
                     tx,
                     &self.records,
                     [b"ch".as_slice(), op.id.as_ref()].concat(),
                 )
-                .next()
-                .is_some();
+                .has_row()?;
                 // Refilling an id the chain already accounts for is not an
                 // append: its actor position is already recorded, so the checks
                 // below cannot apply.
                 if has_op || has_meta || indexed == Some(op.id) || has_children {
                     accounted_entries.insert(op.id);
-                    new_entries.push((op.clone(), meta.clone()));
+                    new_entries.push((op, meta));
                     continue;
                 }
-                let tip =
-                    actor_tips
-                        .get(&(meta.topic_id, meta.actor_id))
-                        .copied()
-                        .or(Self::tx_get::<(u64, OpId)>(
-                            tx,
-                            &self.records,
-                            [
-                                b"at".as_slice(),
-                                meta.topic_id.as_ref(),
-                                meta.actor_id.as_ref(),
-                            ]
-                            .concat(),
-                        )?);
-                match tip {
-                    Some((seq, id)) => {
-                        let expected = seq.checked_add(1).ok_or(Error::InvalidOpId)?;
-                        if meta.actor_seq != expected {
-                            return Err(Error::ActorSeqGap {
-                                expected,
-                                actual: meta.actor_seq,
-                            });
-                        }
-                        if meta.actor_prev != Some(id) {
-                            return Err(Error::ActorPrevMismatch);
-                        }
-                    }
-                    None => {
-                        if meta.actor_seq != 1 {
-                            return Err(Error::ActorSeqGap {
-                                expected: 1,
-                                actual: meta.actor_seq,
-                            });
-                        }
-                        if meta.actor_prev.is_some() {
-                            return Err(Error::ActorPrevMismatch);
-                        }
-                    }
-                }
-                actor_tips.insert((meta.topic_id, meta.actor_id), (meta.actor_seq, op.id));
-                new_entries.push((op.clone(), meta.clone()));
+                check_append(meta, tip)?;
+                actor_tips.insert(meta.actor_id, (meta.actor_seq, op.id));
+                new_entries.push((op, meta));
             }
 
             validate_heads(batch, |meta| Ok(accounted_entries.contains(&meta.id)))?;
-            ensure_deps_resolvable(&new_entries, |dep| {
-                Ok(
-                    Self::tx_get::<Op>(tx, &self.records, Self::key_id(b"o", dep))?.is_some()
-                        && fjall::Readable::contains_key(
-                            tx,
-                            &self.records,
-                            Self::key_id(b"m", dep),
-                        )?,
-                )
+            let metas = new_entries.iter().map(|(_, meta)| *meta);
+            ensure_deps_resolvable(metas, |dep| {
+                let held = rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.seen.contains_key(dep));
+                Ok(held
+                    || Readable::contains_key(tx, &self.records, Self::key_id(b"o", dep))?
+                        && Readable::contains_key(tx, &self.records, Self::key_id(b"m", dep))?)
             })?;
             if let Some(fence) = &self.namespace {
                 let mut charge = 0;
                 for (op, _) in &new_entries {
-                    if !fjall::Readable::contains_key(
-                        tx,
-                        &self.records,
-                        Self::key_id(b"o", &op.id),
-                    )? {
+                    if !Readable::contains_key(tx, &self.records, Self::key_id(b"o", &op.id))? {
                         charge += pending_op_bytes(op)? as u64;
                     }
                 }
@@ -1126,15 +1328,19 @@ impl FjallStorage {
                 Self::tx_put(tx, &self.records, ADMITTED_BYTES, &(admitted + charge))?;
             }
 
-            let mut clock: ActorClock =
-                Self::tx_get(tx, &self.records, Self::key_id(b"ac", &topic_id))?
-                    .unwrap_or_default();
-            let mut max_generation: u64 =
-                Self::tx_get(tx, &self.records, Self::key_id(b"mg", &topic_id))?
-                    .unwrap_or_default();
-            for (op, meta) in new_entries {
-                Self::tx_put(tx, &self.records, Self::key_id(b"o", &op.id), &op)?;
-                self.tx_put_meta(tx, &self.records, &meta)?;
+            let (mut clock, mut max_generation): (ActorClock, u64) = match &rows {
+                Some(rows) => (rows.clock.clone(), rows.generation),
+                None => (
+                    Self::tx_get(tx, &self.records, Self::key_id(b"ac", &topic_id))?
+                        .unwrap_or_default(),
+                    Self::tx_get(tx, &self.records, Self::key_id(b"mg", &topic_id))?
+                        .unwrap_or_default(),
+                ),
+            };
+            let mut tips = BTreeMap::new();
+            for (op, meta) in &new_entries {
+                Self::tx_put(tx, &self.records, Self::key_id(b"o", &op.id), op)?;
+                self.tx_put_meta(tx, &self.records, meta)?;
                 Self::tx_put(
                     tx,
                     &self.records,
@@ -1162,37 +1368,35 @@ impl FjallStorage {
                     &op.id,
                 )?;
                 // A refilled op sits behind the tip, so the tip only advances.
-                let tip_key = [
-                    b"at".as_slice(),
-                    meta.topic_id.as_ref(),
-                    meta.actor_id.as_ref(),
-                ]
-                .concat();
-                let stored_tip: Option<(u64, OpId)> =
-                    Self::tx_get(tx, &self.records, tip_key.as_slice())?;
-                if stored_tip.is_none_or(|(seq, _)| seq < meta.actor_seq) {
-                    Self::tx_put(
-                        tx,
-                        &self.records,
-                        tip_key.as_slice(),
-                        &(meta.actor_seq, op.id),
-                    )?;
+                let tip = match tips.get(&meta.actor_id) {
+                    Some(tip) => Some(*tip),
+                    None => stored_tip(tx, &meta.actor_id)?,
+                };
+                if tip.is_none_or(|(seq, _)| seq < meta.actor_seq) {
+                    tips.insert(meta.actor_id, (meta.actor_seq, op.id));
                 }
                 // Admission drops the buffered copy through the same funnel as
                 // every other removal, so the pending counts and byte budgets
                 // are released in exactly one place.
-                Self::tx_remove_pending(tx, &self.records, &op.id)?;
-                Self::tx_settle_waiters(tx, &self.records, &op.id)?;
+                if !pool_empty {
+                    Self::tx_remove_pending(tx, &self.records, &op.id)?;
+                    Self::tx_settle_waiters(tx, &self.records, &op.id)?;
+                }
                 clock.observe(meta.actor_id, meta.actor_seq);
                 max_generation = max_generation.max(meta.generation);
             }
+            for (actor_id, tip) in &tips {
+                let tip_key = [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat();
+                Self::tx_put(tx, &self.records, tip_key, tip)?;
+            }
+            let fingerprint = topic_fingerprint_for(heads, &clock)?;
             Self::tx_put(tx, &self.records, Self::key_id(b"ac", &topic_id), &clock)?;
             Self::tx_put(tx, &self.records, Self::key_id(b"h", &topic_id), heads)?;
             Self::tx_put(
                 tx,
                 &self.records,
                 Self::key_id(b"fp", &topic_id),
-                &topic_fingerprint_for(heads, &clock)?,
+                &fingerprint,
             )?;
             Self::tx_put(
                 tx,
@@ -1239,8 +1443,100 @@ impl FjallStorage {
                     tx.remove(&self.records, Self::ack_key(&topic_id, peer))?;
                 }
             }
+            let base = base.filter(|base| Some(&base.state) == expected_topic_state.as_ref());
+            if let Some(rows) = rows.or(base) {
+                let mut rows = std::sync::Arc::unwrap_or_clone(rows);
+                if let Some((actor_id, (seq, _))) = tips.first_key_value() {
+                    tx.note_append(topic_id, (rows.epoch, *actor_id, *seq));
+                }
+                if let Some(state) = topic_state {
+                    rows.state = state.clone();
+                }
+                rows.state.heads = heads.clone();
+                (rows.clock, rows.generation) = (clock, max_generation);
+                rows.fingerprint = fingerprint;
+                rows.tips.extend(tips);
+                for (op, meta) in entries {
+                    let head = (OpHeader::from(meta), meta.observed_clock.clone());
+                    rows.seen.insert(op.id, head);
+                }
+                rows.seen.retain(|id, _| heads.contains(id));
+                tx.keep_rows(topic_id, rows);
+            }
             Ok(())
         }
+    }
+
+    /// Replaces the topic's chain by `batch` and journals `eviction`, see
+    /// [`Storage::reset_topic_and_admit`].
+    pub(crate) fn tx_reset_admit(
+        &self,
+        tx: &mut Transaction,
+        expected_state: &TopicState,
+        batch: &AdmittedBatch,
+        eviction: Option<&TopicEviction>,
+    ) -> Result<usize> {
+        let topic_id = &batch.topic_id;
+        let sealed = Self::key_id(SEALED_TOPIC_PREFIX, topic_id);
+        if Self::tx_get::<bool>(tx, &self.records, sealed)?.unwrap_or(false) {
+            return Err(Error::TopicSealed);
+        }
+        let heads: BTreeSet<OpId> =
+            Self::tx_get(tx, &self.records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
+        let state = Self::tx_get(tx, &self.records, Self::key_id(b"ts", topic_id))?
+            .map(|state: TopicState| TopicState { heads, ..state });
+        if state.as_ref() != Some(expected_state) {
+            return Err(Error::AdmissionConflict);
+        }
+        let removed = self.tx_reset_topic(tx, topic_id)?;
+        self.tx_admit_batch(tx, batch)?;
+        // The journal entry commits with the reset that made it the only
+        // copy, so no crash point can leave the payloads unrecorded.
+        if let Some((key, eviction)) = journalled_eviction(eviction) {
+            let key = Self::key_id(EVICTION_PREFIX, &key);
+            if Self::tx_get::<TopicEviction>(tx, &self.records, key.as_slice())?.is_none()
+                && Self::tx_eviction_count(tx, &self.records) >= MAX_PENDING_EVICTIONS
+            {
+                return Err(Error::EvictionJournalFull);
+            }
+            Self::tx_put(tx, &self.records, key, eviction)?;
+        }
+        Ok(removed)
+    }
+
+    /// Buffers `op`, see [`Storage::put_pending_bound`].
+    pub(super) fn tx_put_bound(
+        &self,
+        tx: &mut Transaction,
+        source_peer: PeerId,
+        op: &Op,
+        meta: &OpMeta,
+        genesis: Option<OpId>,
+    ) -> Result<()> {
+        let charge = Self::pending_charge(op, meta)?;
+        if let Some(genesis) = genesis {
+            let state: Option<TopicState> =
+                Self::tx_get(tx, &self.records, Self::key_id(b"ts", &meta.topic_id))?;
+            branch_matches(state.as_ref(), Some(genesis))?;
+        }
+        if let Some(fence) = &self.namespace
+            && Self::tx_pending_record(tx, &self.records, &op.id)?.is_none()
+        {
+            let admitted: u64 =
+                Self::tx_get(tx, &self.records, ADMITTED_BYTES)?.unwrap_or_default();
+            Self::tx_staging_quota(tx, fence, &self.limits)?.check(
+                admitted + Self::tx_pending_bytes(tx, &self.records)?,
+                charge,
+            )?;
+        }
+        Self::tx_put_pending(
+            tx,
+            &self.records,
+            source_peer,
+            op,
+            &meta.missing_deps,
+            charge,
+        )
     }
 
     /// Erase a stored op record, leaving its metadata and indexes behind. Tests
@@ -1251,7 +1547,8 @@ impl FjallStorage {
             tx.remove(&self.records, Self::key_id(b"o", id))?;
             Ok(())
         })
-        .expect("fjall drop op record");
+        .expect("drop op record");
+        self.forget_rows();
     }
 
     /// Erase a stored metadata record, leaving the op and indexes behind.
@@ -1261,7 +1558,8 @@ impl FjallStorage {
             tx.remove(&self.records, Self::key_id(b"m", id))?;
             Ok(())
         })
-        .expect("fjall drop meta record");
+        .expect("drop meta record");
+        self.forget_rows();
     }
 
     /// Store both records and the topic/child indexes while leaving heads and
@@ -1310,69 +1608,30 @@ impl FjallStorage {
             )?;
             Ok(())
         })
-        .expect("fjall orphan op");
+        .expect("orphan op");
     }
 
-    /// The topic as one read sees it, see [`Storage::topic_view`].
-    fn read_topic_view(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+    /// Whether `peer_id` holds an obligation for `topic_id`.
+    pub(super) fn owes_work(
+        tx: &impl Readable,
+        records: &Keyspace,
         topic_id: &TopicId,
-        peer_id: Option<&PeerId>,
-    ) -> Result<Option<TopicView>> {
-        let Some(mut state) =
-            Self::tx_get::<TopicState>(tx, records, Self::key_id(b"ts", topic_id))?
-        else {
-            return Ok(None);
-        };
-        state.heads = Self::tx_get(tx, records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
-        let clock: ActorClock =
-            Self::tx_get(tx, records, Self::key_id(b"ac", topic_id))?.unwrap_or_default();
-        let mut tips = BTreeMap::new();
-        let tip_prefix = [b"at".as_slice(), topic_id.as_ref()].concat();
-        for item in fjall::Readable::prefix(tx, records, tip_prefix) {
-            let (key, value) = item.into_inner()?;
-            let actor = key
-                .get(2 + TopicId::LEN..)
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or_else(|| Error::Storage("corrupt fjall actor tip key".into()))?;
-            tips.insert(
-                ActorId::from_bytes(actor),
-                postcard::from_bytes(value.as_ref())?,
-            );
+        peer_id: &PeerId,
+    ) -> Result<bool> {
+        for key in Self::obligation_keys(topic_id, peer_id) {
+            if Readable::contains_key(tx, records, key)? {
+                return Ok(true);
+            }
         }
-        let fingerprint = match Self::tx_get(tx, records, Self::key_id(b"fp", topic_id))? {
-            Some(fingerprint) => fingerprint,
-            None => topic_fingerprint_for(&state.heads, &clock)?,
-        };
-        let (ack, owed) = match peer_id {
-            Some(peer_id) => (
-                Self::tx_get(tx, records, Self::ack_key(topic_id, peer_id))?,
-                fjall::Readable::prefix(tx, records, Self::obligation_prefix(topic_id, peer_id))
-                    .next()
-                    .is_some(),
-            ),
-            None => (None, false),
-        };
-        Ok(Some(TopicView {
-            epoch: Self::tx_get(tx, records, Self::key_id(TOPIC_EPOCH_PREFIX, topic_id))?
-                .unwrap_or_default(),
-            pending_missing: Self::read_pending_missing(tx, records, topic_id)?,
-            state,
-            clock,
-            tips,
-            fingerprint,
-            ack,
-            owed,
-        }))
+        Ok(false)
     }
 
     fn read_resolvable(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         id: &OpId,
     ) -> Result<Option<TopicId>> {
-        if !fjall::Readable::contains_key(tx, records, Self::key_id(b"o", id))? {
+        if !Readable::contains_key(tx, records, Self::key_id(b"o", id))? {
             return Ok(None);
         }
         Ok(
@@ -1382,13 +1641,13 @@ impl FjallStorage {
     }
 
     fn read_topic_ids(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         topic_id: &TopicId,
     ) -> Result<BTreeSet<OpId>> {
         let prefix = [b"to".as_slice(), topic_id.as_ref()].concat();
         let mut out = BTreeSet::new();
-        for item in fjall::Readable::prefix(tx, records, prefix) {
+        for item in Readable::prefix(tx, records, prefix) {
             let (key, _) = item.into_inner()?;
             out.insert(Self::id_from_key(key.as_ref(), 2 + TopicId::LEN)?);
         }
@@ -1397,8 +1656,8 @@ impl FjallStorage {
 
     /// Up to `limit` indexed positions of an actor after `after`, see [`Storage::actor_range`].
     fn read_actor_range(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         (topic_id, actor_id): (&TopicId, &ActorId),
         after: u64,
         limit: usize,
@@ -1410,13 +1669,13 @@ impl FjallStorage {
         let from = [prefix.as_slice(), &start.to_be_bytes()].concat();
         let to = [prefix.as_slice(), &u64::MAX.to_be_bytes()].concat();
         let mut out = Vec::new();
-        for item in fjall::Readable::range(tx, records, from..=to).take(limit) {
+        for item in Readable::range(tx, records, from..=to).take(limit) {
             let (key, value) = item.into_inner()?;
             let seq = key
                 .get(prefix.len()..)
                 .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
                 .map(u64::from_be_bytes)
-                .ok_or_else(|| Error::Storage("corrupt fjall actor index key".into()))?;
+                .ok_or_else(|| Error::Storage("corrupt actor index key".into()))?;
             out.push((seq, postcard::from_bytes(value.as_ref())?));
         }
         Ok(out)
@@ -1424,8 +1683,8 @@ impl FjallStorage {
 
     /// The position of a stored op and the genesis of the branch holding it.
     fn read_op_branch(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         op_id: &OpId,
     ) -> Result<Option<(MetaPrefix, OpId)>> {
         let Some(meta) = Self::tx_get::<MetaPrefix>(tx, records, Self::key_id(b"m", op_id))? else {
@@ -1448,7 +1707,7 @@ impl FjallStorage {
         // children edges are keyed by op id, not by topic.
         let to_prefix = [b"to".as_slice(), topic_id.as_ref()].concat();
         let mut op_ids = Vec::new();
-        for item in fjall::Readable::prefix(tx, &self.records, to_prefix).take(limit) {
+        for item in Readable::prefix(tx, &self.records, to_prefix).take(limit) {
             let (key, _) = item.into_inner()?;
             op_ids.push(Self::id_from_key(key.as_ref(), 2 + TopicId::LEN)?);
         }
@@ -1470,7 +1729,7 @@ impl FjallStorage {
                 let mut full = false;
                 for dep in &meta.deps {
                     let edge = [b"ch".as_slice(), dep.as_ref(), op_id.as_ref()].concat();
-                    if fjall::Readable::get(tx, &self.records, &edge)?.is_none() {
+                    if Readable::get(tx, &self.records, &edge)?.is_none() {
                         continue;
                     }
                     if rows >= limit {
@@ -1559,7 +1818,7 @@ impl FjallStorage {
         ] {
             let scan = [prefix, topic_id.as_ref()].concat();
             let mut keys = Vec::new();
-            for item in fjall::Readable::prefix(tx, &self.records, scan) {
+            for item in Readable::prefix(tx, &self.records, scan) {
                 let (key, _) = item.into_inner()?;
                 keys.push(key.to_vec());
             }
@@ -1583,17 +1842,42 @@ impl FjallStorage {
     }
 }
 
-impl Storage for FjallStorage {
+impl Storage for DatabaseStorage {
     fn read_snapshot<R>(&self, read: impl FnOnce(&dyn SnapshotRead) -> Result<R>) -> Result<R> {
-        read(&FjallSnapshot {
-            tx: self.snapshot()?,
+        let (stamp, tx) = self.stamped()?;
+        read(&DatabaseSnapshot {
+            stamp,
+            tx,
             store: self,
             shown: Default::default(),
             counted: Default::default(),
         })
     }
     fn put_admitted_batch(&self, batch: AdmittedBatch) -> Result<()> {
+        if self.shares_syncs() {
+            return self.admit_grouped(vec![batch]);
+        }
         self.transaction_once(|tx| self.tx_admit_batch(tx, &batch))
+    }
+    fn put_admitted_batches(&self, batches: Vec<AdmittedBatch>) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        if self.shares_syncs() {
+            return self.admit_grouped(batches);
+        }
+        self.admit_members(&[(0, &batches)])
+            .map_err(|(_, error)| error)
+    }
+    /// A namespace view commits alone, since its fence belongs to one session.
+    fn shares_syncs(&self) -> bool {
+        self.namespace.is_none()
+            && self.durability != Durability::Buffer
+            && !self.db.strengths().cheap_syncs
+    }
+
+    fn joins_topics(&self) -> bool {
+        self.namespace.is_none()
     }
 
     fn reset_topic_and_admit(
@@ -1603,47 +1887,14 @@ impl Storage for FjallStorage {
         batch: AdmittedBatch,
         eviction: Option<&TopicEviction>,
     ) -> Result<usize> {
+        if batch.topic_id != *topic_id {
+            return Err(Error::TopicMismatch);
+        }
         // A namespace holds one candidate branch; replacing it is the node's decision.
         if self.namespace.is_some() {
             return Err(Error::StaleIncarnation);
         }
-        self.transaction_once(|tx| {
-            if Self::tx_get::<bool>(
-                tx,
-                &self.records,
-                Self::key_id(SEALED_TOPIC_PREFIX, topic_id),
-            )?
-            .unwrap_or(false)
-            {
-                return Err(Error::TopicSealed);
-            }
-            let current_heads: BTreeSet<OpId> =
-                Self::tx_get(tx, &self.records, Self::key_id(b"h", topic_id))?.unwrap_or_default();
-            let current_topic_state: Option<TopicState> =
-                Self::tx_get::<TopicState>(tx, &self.records, Self::key_id(b"ts", topic_id))?.map(
-                    |mut state| {
-                        state.heads = current_heads;
-                        state
-                    },
-                );
-            if current_topic_state.as_ref() != Some(expected_topic_state) {
-                return Err(Error::AdmissionConflict);
-            }
-            let removed = self.tx_reset_topic(tx, topic_id)?;
-            self.tx_admit_batch(tx, &batch)?;
-            // The journal entry commits with the reset that made it the only
-            // copy, so no crash point can leave the payloads unrecorded.
-            if let Some((key, eviction)) = journalled_eviction(eviction) {
-                let key = Self::key_id(EVICTION_PREFIX, &key);
-                if Self::tx_get::<TopicEviction>(tx, &self.records, key.as_slice())?.is_none()
-                    && Self::tx_eviction_count(tx, &self.records) >= MAX_PENDING_EVICTIONS
-                {
-                    return Err(Error::EvictionJournalFull);
-                }
-                Self::tx_put(tx, &self.records, key, eviction)?;
-            }
-            Ok(removed)
-        })
+        self.transaction_once(|tx| self.tx_reset_admit(tx, expected_topic_state, &batch, eviction))
     }
 
     fn seal_topic(&self, topic_id: &TopicId) -> Result<bool> {
@@ -1670,7 +1921,7 @@ impl Storage for FjallStorage {
 
     fn pending_evictions(&self) -> Result<Vec<TopicEviction>> {
         let mut out = Vec::new();
-        for item in fjall::Readable::prefix(&self.snapshot()?, &self.records, EVICTION_PREFIX) {
+        for item in Readable::prefix(&self.snapshot()?, &self.records, EVICTION_PREFIX) {
             let (_, value) = item.into_inner()?;
             out.push(postcard::from_bytes(value.as_ref())?);
         }
@@ -1685,73 +1936,93 @@ impl Storage for FjallStorage {
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>> {
         self.counters.count_op();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let op: Option<Op> = Self::tx_get(&read_tx, &self.records, Self::key_id(b"o", id))?;
         match op {
-            Some(op) if self.shown(&read_tx, &op.signed.body.topic_id)? => Ok(Some(op)),
+            Some(op) if self.shown((stamp, &read_tx), &op.signed.body.topic_id)? => Ok(Some(op)),
             _ => Ok(None),
         }
     }
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>> {
         self.counters.count_meta();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let stored: Option<StoredMeta> =
             Self::tx_get(&read_tx, &self.records, Self::key_id(b"m", id))?;
         match stored {
-            Some(stored) if self.shown(&read_tx, &stored.topic_id)? => {
+            Some(stored) if self.shown((stamp, &read_tx), &stored.topic_id)? => {
                 self.loaded_meta(&read_tx, &self.records, stored).map(Some)
             }
             _ => Ok(None),
         }
     }
+    fn get_header(&self, id: &OpId) -> Result<Option<OpHeader>> {
+        match self.held_head(id) {
+            Some((header, _)) => Ok(Some(header)),
+            None => self.read_snapshot(|read| read.get_header(id)),
+        }
+    }
+    fn get_observation(&self, id: &OpId) -> Result<Option<(OpHeader, ActorClock)>> {
+        match self.held_head(id) {
+            Some(head) => Ok(Some(head)),
+            None => self.read_snapshot(|read| read.get_observation(id)),
+        }
+    }
     fn get_position(&self, id: &OpId) -> Result<Option<OpPosition>> {
         self.counters.count_meta();
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let prefix: Option<MetaPrefix> =
             Self::tx_get(&read_tx, &self.records, Self::key_id(b"m", id))?;
         match prefix {
-            Some(prefix) if self.shown(&read_tx, &prefix.topic_id)? => Ok(Some(prefix.into())),
+            Some(prefix) if self.shown((stamp, &read_tx), &prefix.topic_id)? => {
+                Ok(Some(prefix.into()))
+            }
             _ => Ok(None),
         }
     }
     fn dep_resolvable(&self, id: &OpId) -> Result<bool> {
-        let read_tx = self.snapshot()?;
+        if self.held_head(id).is_some() {
+            return Ok(true);
+        }
+        let (stamp, read_tx) = self.stamped()?;
         match Self::read_resolvable(&read_tx, &self.records, id)? {
-            Some(topic_id) => self.shown(&read_tx, &topic_id),
+            Some(topic_id) => self.shown((stamp, &read_tx), &topic_id),
             None => Ok(false),
         }
     }
     fn list_ops(&self, topic_id: &TopicId) -> Result<Vec<Op>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(Vec::new());
         }
         let prefix = [b"to".as_slice(), topic_id.as_ref()].concat();
         let mut out = Vec::new();
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             let (key, _) = item.into_inner()?;
             let id = Self::id_from_key(key.as_ref(), 2 + TopicId::LEN)?;
-            let value = fjall::Readable::get(&read_tx, &self.records, Self::key_id(b"o", &id))?
+            let value = Readable::get(&read_tx, &self.records, Self::key_id(b"o", &id))?
                 .ok_or_else(|| Error::Storage(format!("missing op indexed for topic: {id}")))?;
             out.push(postcard::from_bytes(value.as_ref())?);
         }
         Ok(out)
     }
     fn list_op_ids(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(BTreeSet::new());
         }
         Self::read_topic_ids(&read_tx, &self.records, topic_id)
     }
     fn heads(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.state.heads.clone());
+        }
         Ok(self.get(Self::key_id(b"h", topic_id))?.unwrap_or_default())
     }
     fn children(&self, op_id: &OpId) -> Result<BTreeSet<OpId>> {
-        let read_tx = self.snapshot()?;
+        let (stamp, read_tx) = self.stamped()?;
         let prefix = [b"ch".as_slice(), op_id.as_ref()].concat();
         let mut out = BTreeSet::new();
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             let (key, _) = item.into_inner()?;
             out.insert(Self::id_from_key(key.as_ref(), 2 + OpId::LEN)?);
         }
@@ -1767,7 +2038,7 @@ impl Storage for FjallStorage {
             )
         };
         if let Some(topic_id) = topic_of(op_id)? {
-            return Ok(if self.shown(&read_tx, &topic_id)? {
+            return Ok(if self.shown((stamp, &read_tx), &topic_id)? {
                 out
             } else {
                 BTreeSet::new()
@@ -1776,7 +2047,7 @@ impl Storage for FjallStorage {
         let mut shown = BTreeSet::new();
         for child in out {
             if let Some(topic_id) = topic_of(&child)?
-                && self.shown(&read_tx, &topic_id)?
+                && self.shown((stamp, &read_tx), &topic_id)?
             {
                 shown.insert(child);
             }
@@ -1784,8 +2055,11 @@ impl Storage for FjallStorage {
         Ok(shown)
     }
     fn actor_tip(&self, topic_id: &TopicId, actor_id: &ActorId) -> Result<Option<(u64, OpId)>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.tips.get(actor_id).copied());
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(None);
         }
         let key = [b"at".as_slice(), topic_id.as_ref(), actor_id.as_ref()].concat();
@@ -1797,8 +2071,16 @@ impl Storage for FjallStorage {
         actor_id: &ActorId,
         seq: u64,
     ) -> Result<Option<OpId>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        // No admitted op of an actor is above its tip.
+        if let Some(rows) = self.current_rows(topic_id)? {
+            match rows.tips.get(actor_id) {
+                Some((tip, id)) if *tip == seq => return Ok(Some(*id)),
+                Some((tip, _)) if *tip > seq => {}
+                _ => return Ok(None),
+            }
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(None);
         }
         let key = [
@@ -1817,8 +2099,8 @@ impl Storage for FjallStorage {
         after: u64,
         limit: usize,
     ) -> Result<Vec<(u64, OpId)>> {
-        let read_tx = self.snapshot()?;
-        if !self.shown(&read_tx, topic_id)? {
+        let (stamp, read_tx) = self.stamped()?;
+        if !self.shown((stamp, &read_tx), topic_id)? {
             return Ok(Vec::new());
         }
         let out =
@@ -1827,26 +2109,37 @@ impl Storage for FjallStorage {
         Ok(out)
     }
     fn actor_clock(&self, topic_id: &TopicId) -> Result<ActorClock> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.clock.clone());
+        }
         Ok(self.get(Self::key_id(b"ac", topic_id))?.unwrap_or_default())
     }
     fn topic_fingerprint(&self, topic_id: &TopicId) -> Result<[u8; 32]> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.fingerprint);
+        }
         match self.get(Self::key_id(b"fp", topic_id))? {
             Some(fingerprint) => Ok(fingerprint),
             None => topic_fingerprint_for(&self.heads(topic_id)?, &self.actor_clock(topic_id)?),
         }
     }
     fn max_generation(&self, topic_id: &TopicId) -> Result<u64> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(rows.generation);
+        }
         Ok(self.get(Self::key_id(b"mg", topic_id))?.unwrap_or_default())
     }
     fn topic_state(&self, topic_id: &TopicId) -> Result<Option<TopicState>> {
+        if let Some(rows) = self.current_rows(topic_id)? {
+            return Ok(Some(rows.state.clone()));
+        }
         let read_tx = self.snapshot()?;
-        let Some(value) =
-            fjall::Readable::get(&read_tx, &self.records, Self::key_id(b"ts", topic_id))?
+        let Some(value) = Readable::get(&read_tx, &self.records, Self::key_id(b"ts", topic_id))?
         else {
             return Ok(None);
         };
         let mut state: TopicState = postcard::from_bytes(value.as_ref())?;
-        state.heads = fjall::Readable::get(&read_tx, &self.records, Self::key_id(b"h", topic_id))?
+        state.heads = Readable::get(&read_tx, &self.records, Self::key_id(b"h", topic_id))?
             .map(|value| postcard::from_bytes(value.as_ref()))
             .transpose()?
             .unwrap_or_default();
@@ -1855,7 +2148,7 @@ impl Storage for FjallStorage {
     fn list_topics(&self) -> Result<Vec<TopicInfo>> {
         // v0 keeps this simple: scan durable topic records instead of maintaining a second index.
         let mut out = Vec::new();
-        for item in fjall::Readable::prefix(&self.snapshot()?, &self.records, b"ts") {
+        for item in Readable::prefix(&self.snapshot()?, &self.records, b"ts") {
             let value = item.value()?;
             let s: TopicState = postcard::from_bytes(value.as_ref())?;
             out.push(TopicInfo {
@@ -1871,7 +2164,13 @@ impl Storage for FjallStorage {
         topic_id: &TopicId,
         peer_id: Option<&PeerId>,
     ) -> Result<Option<TopicView>> {
-        Self::read_topic_view(&self.snapshot()?, &self.records, topic_id, peer_id)
+        if peer_id.is_none()
+            && let Some(view) = self.held_view(topic_id)
+        {
+            return Ok(Some(view));
+        }
+        let (stamp, read_tx) = self.stamped()?;
+        self.view_at((stamp, &read_tx), topic_id, peer_id)
     }
     fn peer_reached_op(&self, peer_id: &PeerId, op_id: &OpId) -> Result<bool> {
         let read_tx = self.snapshot()?;
@@ -1893,7 +2192,7 @@ impl Storage for FjallStorage {
         let mut peers = Vec::new();
         let prefix = [PEER_ACK_PREFIX, meta.topic_id.as_ref()].concat();
         let position = meta.into();
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             let value = item.value()?;
             let ack: PeerAck = postcard::from_bytes(value.as_ref())?;
             if ack_reached_op(&ack, genesis, op_id, &position) {
@@ -1913,31 +2212,8 @@ impl Storage for FjallStorage {
         meta: OpMeta,
         genesis: Option<OpId>,
     ) -> Result<()> {
-        let charge = Self::pending_charge(&op, &meta)?;
-        self.transaction_bulk(|tx| {
-            if let Some(genesis) = genesis {
-                let state: Option<TopicState> =
-                    Self::tx_get(tx, &self.records, Self::key_id(b"ts", &meta.topic_id))?;
-                branch_matches(state.as_ref(), Some(genesis))?;
-            }
-            if let Some(fence) = &self.namespace
-                && Self::tx_pending_record(tx, &self.records, &op.id)?.is_none()
-            {
-                let admitted: u64 =
-                    Self::tx_get(tx, &self.records, ADMITTED_BYTES)?.unwrap_or_default();
-                Self::tx_staging_quota(tx, fence, &self.limits)?.check(
-                    admitted + Self::tx_pending_bytes(tx, &self.records)?,
-                    charge,
-                )?;
-            }
-            Self::tx_put_pending(
-                tx,
-                &self.records,
-                source_peer,
-                &op,
-                &meta.missing_deps,
-                charge,
-            )
+        self.transaction_kind(false, Durability::Buffer, |tx| {
+            self.tx_put_bound(tx, source_peer, &op, &meta, genesis)
         })
     }
     fn pending_waiters(&self, dep_id: &OpId) -> Result<Vec<(PeerId, Op)>> {
@@ -1947,13 +2223,15 @@ impl Storage for FjallStorage {
         self.read_ready_after(after, limit)
     }
     fn pending_missing_deps(&self, topic_id: &TopicId) -> Result<BTreeSet<OpId>> {
-        Self::read_pending_missing(&self.snapshot()?, &self.records, topic_id)
+        let (stamp, read_tx) = self.stamped()?;
+        self.waits_at((stamp, &read_tx), topic_id)
+            .map(std::sync::Arc::unwrap_or_clone)
     }
     fn is_pending(&self, op_id: &OpId) -> Result<bool> {
         Ok(Self::tx_pending_record(&self.snapshot()?, &self.records, op_id)?.is_some())
     }
     fn remove_pending_op(&self, op_id: &OpId) -> Result<()> {
-        self.transaction(|tx| Self::tx_remove_pending(tx, &self.records, op_id))
+        self.transaction_relearned(|tx| Self::tx_remove_pending(tx, &self.records, op_id))
     }
     fn expire_pending(&self, now_ms: u64, max_idle_ms: u64) -> Result<usize> {
         self.expire_pending_ops(now_ms, max_idle_ms)
@@ -1973,7 +2251,7 @@ impl Storage for FjallStorage {
         let mut out = Vec::new();
         let read_tx = self.snapshot()?;
         let prefix = [PEER_ACK_PREFIX, topic_id.as_ref()].concat();
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             out.push(postcard::from_bytes(item.value()?.as_ref())?);
         }
         Ok(out)
@@ -1994,7 +2272,7 @@ impl Storage for FjallStorage {
     fn all_sync_obligations(&self) -> Result<Vec<SyncObligation>> {
         let mut out = Vec::new();
         let read_tx = self.snapshot()?;
-        for item in fjall::Readable::prefix(&read_tx, &self.records, OBLIGATION_PREFIX) {
+        for item in Readable::prefix(&read_tx, &self.records, OBLIGATION_PREFIX) {
             let (key, value) = item.into_inner()?;
             if key.len() != OBLIGATION_KEY_LEN {
                 continue;
@@ -2006,7 +2284,7 @@ impl Storage for FjallStorage {
     }
 
     fn apply_peer_ack(&self, ack: PeerAck) -> Result<usize> {
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             let commit = Self::tx_ack_commit(tx, &self.records, &ack)??;
             Self::tx_apply_ack(tx, &self.records, &ack, commit)
         })
@@ -2016,7 +2294,7 @@ impl Storage for FjallStorage {
         if acks.is_empty() {
             return Ok(Vec::new());
         }
-        self.transaction(|tx| {
+        self.transaction_relearned(|tx| {
             let mut results = Vec::with_capacity(acks.len());
             for ack in &acks {
                 match Self::tx_ack_commit(tx, &self.records, ack)? {
@@ -2041,7 +2319,7 @@ impl Storage for FjallStorage {
         let prefix = Self::obligation_prefix(topic_id, peer_id);
         let mut out = Vec::new();
         let read_tx = self.snapshot()?;
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             let value = item.value()?;
             out.push(postcard::from_bytes(value.as_ref())?);
         }
@@ -2052,26 +2330,14 @@ impl Storage for FjallStorage {
     fn sync_obligation_count(&self, peer_id: &PeerId, topic_id: &TopicId) -> Result<usize> {
         let read_tx = self.snapshot()?;
         let mut count = 0;
-        for target in [
-            ObligationTarget::Clock(ActorClock::new()),
-            ObligationTarget::Repair(BTreeSet::new()),
-        ] {
-            let key = Self::obligation_key(&SyncObligation {
-                peer_id: *peer_id,
-                topic_id: *topic_id,
-                target,
-            });
-            count += usize::from(fjall::Readable::contains_key(&read_tx, &self.records, key)?);
+        for key in Self::obligation_keys(topic_id, peer_id) {
+            count += usize::from(Readable::contains_key(&read_tx, &self.records, key)?);
         }
         Ok(count)
     }
 
     fn has_sync_obligations(&self, peer_id: &PeerId, topic_id: &TopicId) -> Result<bool> {
-        let prefix = Self::obligation_prefix(topic_id, peer_id);
-        let read_tx = self.snapshot()?;
-        Ok(fjall::Readable::prefix(&read_tx, &self.records, prefix)
-            .next()
-            .is_some())
+        Self::owes_work(&self.snapshot()?, &self.records, topic_id, peer_id)
     }
 
     fn next_attempt_epoch(&self) -> Result<u64> {
@@ -2086,15 +2352,7 @@ impl Storage for FjallStorage {
     }
 
     fn put_sync_status(&self, status: SyncPeerStatus) -> Result<()> {
-        self.put(
-            [
-                b"ss".as_slice(),
-                status.topic_id.as_ref(),
-                status.peer_id.as_ref(),
-            ]
-            .concat(),
-            &status,
-        )
+        self.replace_status(status)
     }
 
     fn update_sync_status(
@@ -2103,30 +2361,34 @@ impl Storage for FjallStorage {
         topic_id: &TopicId,
         update: &SyncStatusUpdate,
     ) -> Result<SyncPeerStatus> {
-        let key = [b"ss".as_slice(), topic_id.as_ref(), peer_id.as_ref()].concat();
-        self.transaction(|tx| {
-            let mut status = fjall::Readable::get(tx, &self.records, key.as_slice())?
-                .map(|bytes| decode_status(bytes.as_ref()))
-                .transpose()?
-                .unwrap_or_else(|| new_peer_status(*peer_id, *topic_id));
-            // A rejected update leaves no record behind for a peer that had none.
-            if apply_status_update(&mut status, update) {
-                Self::tx_put(tx, &self.records, key.as_slice(), &status)?;
-            }
-            Ok(status)
-        })
+        self.update_status((*topic_id, *peer_id), update)
+    }
+
+    fn save_statuses(&self) -> Result<()> {
+        self.store_statuses()
+    }
+
+    fn forget_rows(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
+    }
+
+    fn statuses_due(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.statuses.as_ref().is_some_and(|book| book.is_due(now))
     }
 
     fn topic_obligation_counts(&self, topic_id: &TopicId) -> Result<BTreeMap<PeerId, usize>> {
         let mut counts = BTreeMap::new();
         let read_tx = self.snapshot()?;
         let prefix = [OBLIGATION_PREFIX, topic_id.as_ref()].concat();
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
+        for item in Readable::prefix(&read_tx, &self.records, prefix) {
             let key = item.key()?;
             let peer = key
                 .get(2 + TopicId::LEN..2 + TopicId::LEN + PeerId::LEN)
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or_else(|| Error::Storage("corrupt fjall obligation key".into()))?;
+                .ok_or_else(|| Error::Storage("corrupt obligation key".into()))?;
             *counts.entry(PeerId::from_bytes(peer)).or_default() += 1;
         }
         Ok(counts)
@@ -2159,14 +2421,7 @@ impl Storage for FjallStorage {
     }
 
     fn sync_statuses(&self, topic_id: &TopicId) -> Result<Vec<SyncPeerStatus>> {
-        let prefix = [b"ss".as_slice(), topic_id.as_ref()].concat();
-        let mut out = Vec::new();
-        let read_tx = self.snapshot()?;
-        for item in fjall::Readable::prefix(&read_tx, &self.records, prefix) {
-            let value = item.value()?;
-            out.push(decode_status(value.as_ref())?);
-        }
-        Ok(out)
+        self.read_statuses(topic_id)
     }
 
     fn reset_topic(&self, topic_id: &TopicId) -> Result<usize> {
@@ -2277,20 +2532,20 @@ fn clock_node_key(topic_id: &TopicId, hash: &[u8; 32]) -> Vec<u8> {
     [CLOCK_NODE, topic_id.as_ref(), hash].concat()
 }
 
-impl FjallStorage {
+impl DatabaseStorage {
     /// Store `meta` in `records`, a large observed clock with the nodes
     /// `records` does not hold yet, in the same transaction.
     pub(super) fn tx_put_meta(
         &self,
         tx: &mut Transaction,
-        records: &fjall::OptimisticTxKeyspace,
+        records: &Keyspace,
         meta: &OpMeta,
     ) -> Result<()> {
         let observed_clock = match meta.observed_clock.root_hash() {
             Some(root) if meta.observed_clock.len() > INLINE_CLOCK_ENTRIES => {
                 meta.observed_clock.visit_nodes(|record| {
                     let key = clock_node_key(&meta.topic_id, &record.hash);
-                    if fjall::Readable::contains_key(tx, records, &key)? {
+                    if Readable::contains_key(tx, records, &key)? {
                         return Ok(true);
                     }
                     Self::tx_put(tx, records, key, &record)?;
@@ -2320,8 +2575,8 @@ impl FjallStorage {
 
     /// Validate a copied clock against this activation's persisted node view.
     pub(super) fn validate_meta(
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         topic: &TopicId,
         bytes: &[u8],
         cache: &mut crate::clock::scan::ClockScan,
@@ -2332,10 +2587,8 @@ impl FjallStorage {
         }
         if let Some(root) = validation_root(tail)? {
             cache.validate(root, |hash| {
-                Ok(
-                    fjall::Readable::get(tx, records, clock_node_key(topic, hash))?
-                        .map(|bytes| bytes.to_vec()),
-                )
+                Ok(Readable::get(tx, records, clock_node_key(topic, hash))?
+                    .map(|bytes| bytes.to_vec()))
             })?;
         }
         Ok(())
@@ -2343,18 +2596,16 @@ impl FjallStorage {
 
     fn loaded_clock(
         &self,
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         topic: &TopicId,
         stored: StoredClock,
     ) -> Result<ActorClock> {
         let clock = match stored {
             StoredClock::Nodes(root) => {
                 let clock = ActorClock::load(&root, &self.clocks, |hash| {
-                    Ok(
-                        fjall::Readable::get(tx, records, clock_node_key(topic, hash))?
-                            .map(|bytes| bytes.to_vec()),
-                    )
+                    Ok(Readable::get(tx, records, clock_node_key(topic, hash))?
+                        .map(|bytes| bytes.to_vec()))
                 })?;
                 self.clocks.keep(&clock);
                 clock
@@ -2367,8 +2618,8 @@ impl FjallStorage {
     /// `stored` with its observed clock loaded from the nodes `records` holds.
     fn loaded_meta(
         &self,
-        tx: &impl fjall::Readable,
-        records: &fjall::OptimisticTxKeyspace,
+        tx: &impl Readable,
+        records: &Keyspace,
         stored: StoredMeta,
     ) -> Result<OpMeta> {
         let observed_clock =
@@ -2393,12 +2644,12 @@ impl FjallStorage {
 /// which held every clock entry, and drop the clock nodes, as an old store has.
 #[cfg(test)]
 pub(crate) fn write_legacy_metas(
-    tx: &mut fjall::OptimisticWriteTx,
-    records: &fjall::OptimisticTxKeyspace,
+    tx: &mut commonstorage::WriteTransaction,
+    records: &Keyspace,
 ) -> Result<()> {
     let cache = crate::clock::store::ClockCache::default();
     let mut legacy = Vec::new();
-    for item in fjall::Readable::prefix(tx, records, b"m") {
+    for item in Readable::prefix(tx, records, b"m") {
         let (key, value) = item.into_inner()?;
         if key.len() != 1 + OpId::LEN {
             continue;
@@ -2408,7 +2659,7 @@ pub(crate) fn write_legacy_metas(
             StoredClock::Inline(clock) => clock,
             StoredClock::Nodes(root) => ActorClock::load(&root, &cache, |hash| {
                 Ok(
-                    fjall::Readable::get(tx, records, clock_node_key(&stored.topic_id, hash))?
+                    Readable::get(tx, records, clock_node_key(&stored.topic_id, hash))?
                         .map(|bytes| bytes.to_vec()),
                 )
             })?,
@@ -2428,7 +2679,7 @@ pub(crate) fn write_legacy_metas(
         };
         legacy.push((key.to_vec(), postcard::to_allocvec(&meta)?));
     }
-    let nodes = fjall::Readable::prefix(tx, records, CLOCK_NODE)
+    let nodes = Readable::prefix(tx, records, CLOCK_NODE)
         .map(|item| Ok(item.key()?.to_vec()))
         .collect::<Result<Vec<_>>>()?;
     for key in nodes {
@@ -2464,16 +2715,16 @@ struct HeaderPrefix {
     actor_prev: Option<OpId>,
 }
 
-fn decode_header(bytes: &[u8]) -> Result<crate::storage::OpHeader> {
+fn decode_header(bytes: &[u8]) -> Result<OpHeader> {
     Ok(header_tail(bytes)?.0)
 }
 
-fn header_tail(bytes: &[u8]) -> Result<(crate::storage::OpHeader, &[u8])> {
+fn header_tail(bytes: &[u8]) -> Result<(OpHeader, &[u8])> {
     let (prefix, rest): (HeaderPrefix, _) = postcard::take_from_bytes(bytes)?;
     let rest = skip_ids(rest)?;
     let (generation, rest): (u64, _) = postcard::take_from_bytes(rest)?;
     Ok((
-        crate::storage::OpHeader {
+        OpHeader {
             topic_id: prefix.topic_id,
             actor_id: prefix.actor_id,
             actor_seq: prefix.actor_seq,
@@ -2586,30 +2837,32 @@ impl From<MetaPrefix> for OpPosition {
 }
 
 /// One read transaction seen through [`SnapshotRead`].
-struct FjallSnapshot<'a> {
-    tx: fjall::Snapshot,
-    store: &'a FjallStorage,
+struct DatabaseSnapshot<'a> {
+    /// The cache mark taken before `tx` was opened.
+    stamp: u64,
+    tx: Reading,
+    store: &'a DatabaseStorage,
     /// The last topic whose visibility this snapshot read.
     shown: std::cell::Cell<Option<(TopicId, bool)>>,
     counted: std::cell::Cell<Option<(TopicId, usize)>>,
 }
 
-impl FjallSnapshot<'_> {
+impl DatabaseSnapshot<'_> {
     fn sync_record(
         &self,
         prefix: &[u8],
         topic: &TopicId,
         limit: usize,
         reserve: &mut dyn FnMut(crate::storage::SnapshotCharge) -> Result<()>,
-    ) -> Result<Option<fjall::UserValue>> {
-        // Fjall may allocate an oversized raw value inside get; this envelope
+    ) -> Result<Option<ByteView>> {
+        // The database may allocate an oversized raw value inside get; this envelope
         // bounds admitted records and decoding, not that backend allocation.
         reserve(crate::storage::SnapshotCharge::Read { bytes: limit })?;
         self.store.counters.count_meta();
-        let value = fjall::Readable::get(
+        let value = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(prefix, topic),
+            DatabaseStorage::key_id(prefix, topic),
         )?;
         if value.as_ref().is_some_and(|value| value.len() > limit) {
             return Err(Error::SyncCapacity(format!(
@@ -2619,19 +2872,24 @@ impl FjallSnapshot<'_> {
         Ok(value)
     }
 
+    /// The held position and observed clock of a head this snapshot shows.
+    fn held_head(&self, id: &OpId) -> Option<(OpHeader, ActorClock)> {
+        self.store.cache.as_ref()?.head(id, self.stamp)
+    }
+
     fn shown(&self, topic_id: &TopicId) -> Result<bool> {
         if let Some((known, shown)) = self.shown.get()
             && known == *topic_id
         {
             return Ok(shown);
         }
-        let shown = self.store.shown(&self.tx, topic_id)?;
+        let shown = self.store.shown((self.stamp, &self.tx), topic_id)?;
         self.shown.set(Some((*topic_id, shown)));
         Ok(shown)
     }
 }
 
-impl SnapshotRead for FjallSnapshot<'_> {
+impl SnapshotRead for DatabaseSnapshot<'_> {
     fn sync_identity(
         &self,
         topic: &TopicId,
@@ -2702,10 +2960,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
         {
             return Ok(count);
         }
-        let count = fjall::Readable::get(
+        let count = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"ac", topic_id),
+            DatabaseStorage::key_id(b"ac", topic_id),
         )?
         .map(|bytes| ActorClock::decode_counted(&bytes, &BTreeSet::new()).map(|(_, count)| count))
         .transpose()?
@@ -2719,10 +2977,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
         reserve: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<Op>> {
         self.store.counters.count_op();
-        let Some(bytes) = fjall::Readable::get(
+        let Some(bytes) = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"o", id),
+            DatabaseStorage::key_id(b"o", id),
         )?
         else {
             return Ok(None);
@@ -2731,12 +2989,15 @@ impl SnapshotRead for FjallSnapshot<'_> {
         let op: Op = postcard::from_bytes(&bytes)?;
         Ok(self.shown(&op.signed.body.topic_id)?.then_some(op))
     }
-    fn get_observation(&self, id: &OpId) -> Result<Option<(crate::storage::OpHeader, ActorClock)>> {
+    fn get_observation(&self, id: &OpId) -> Result<Option<(OpHeader, ActorClock)>> {
         self.store.counters.count_meta();
-        let Some(bytes) = fjall::Readable::get(
+        if let Some(head) = self.held_head(id) {
+            return Ok(Some(head));
+        }
+        let Some(bytes) = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"m", id),
+            DatabaseStorage::key_id(b"m", id),
         )?
         else {
             return Ok(None);
@@ -2752,12 +3013,15 @@ impl SnapshotRead for FjallSnapshot<'_> {
         Ok(Some((header, clock)))
     }
 
-    fn get_header(&self, id: &OpId) -> Result<Option<crate::storage::OpHeader>> {
+    fn get_header(&self, id: &OpId) -> Result<Option<OpHeader>> {
         self.store.counters.count_meta();
-        let header = fjall::Readable::get(
+        if let Some((header, _)) = self.held_head(id) {
+            return Ok(Some(header));
+        }
+        let header = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"m", id),
+            DatabaseStorage::key_id(b"m", id),
         )?
         .map(|bytes| decode_header(&bytes))
         .transpose()?;
@@ -2779,10 +3043,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
             ));
         }
         self.store.counters.count_meta();
-        let Some(bytes) = fjall::Readable::get(
+        let Some(bytes) = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"m", id),
+            DatabaseStorage::key_id(b"m", id),
         )?
         else {
             return Ok(None);
@@ -2800,24 +3064,24 @@ impl SnapshotRead for FjallSnapshot<'_> {
         peer_id: &PeerId,
         actors: &BTreeSet<ActorId>,
     ) -> Result<Option<crate::storage::RequestView>> {
-        let state: Option<TopicState> = FjallStorage::tx_get(
+        let state: Option<TopicState> = DatabaseStorage::tx_get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"ts", topic_id),
+            DatabaseStorage::key_id(b"ts", topic_id),
         )?;
         let Some(state) = state else {
             return Ok(None);
         };
-        let epoch = FjallStorage::tx_get(
+        let epoch = DatabaseStorage::tx_get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(TOPIC_EPOCH_PREFIX, topic_id),
+            DatabaseStorage::key_id(TOPIC_EPOCH_PREFIX, topic_id),
         )?
         .unwrap_or_default();
-        let (clock, count) = fjall::Readable::get(
+        let (clock, count) = Readable::get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"ac", topic_id),
+            DatabaseStorage::key_id(b"ac", topic_id),
         )?
         .map(|bytes| ActorClock::decode_counted(&bytes, actors))
         .transpose()?
@@ -2836,14 +3100,15 @@ impl SnapshotRead for FjallSnapshot<'_> {
         topic_id: &TopicId,
         peer_id: Option<&PeerId>,
     ) -> Result<Option<TopicView>> {
-        FjallStorage::read_topic_view(&self.tx, &self.store.records, topic_id, peer_id)
+        self.store
+            .view_at((self.stamp, &self.tx), topic_id, peer_id)
     }
     fn get_op(&self, id: &OpId) -> Result<Option<Op>> {
         self.store.counters.count_op();
-        let op: Option<Op> = FjallStorage::tx_get(
+        let op: Option<Op> = DatabaseStorage::tx_get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"o", id),
+            DatabaseStorage::key_id(b"o", id),
         )?;
         match op {
             Some(op) if self.shown(&op.signed.body.topic_id)? => Ok(Some(op)),
@@ -2852,10 +3117,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
     }
     fn get_meta(&self, id: &OpId) -> Result<Option<OpMeta>> {
         self.store.counters.count_meta();
-        let stored: Option<StoredMeta> = FjallStorage::tx_get(
+        let stored: Option<StoredMeta> = DatabaseStorage::tx_get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"m", id),
+            DatabaseStorage::key_id(b"m", id),
         )?;
         match stored {
             Some(stored) if self.shown(&stored.topic_id)? => self
@@ -2867,10 +3132,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
     }
     fn get_position(&self, id: &OpId) -> Result<Option<OpPosition>> {
         self.store.counters.count_meta();
-        let prefix: Option<MetaPrefix> = FjallStorage::tx_get(
+        let prefix: Option<MetaPrefix> = DatabaseStorage::tx_get(
             &self.tx,
             &self.store.records,
-            FjallStorage::key_id(b"m", id),
+            DatabaseStorage::key_id(b"m", id),
         )?;
         match prefix {
             Some(prefix) if self.shown(&prefix.topic_id)? => Ok(Some(prefix.into())),
@@ -2878,7 +3143,10 @@ impl SnapshotRead for FjallSnapshot<'_> {
         }
     }
     fn dep_resolvable(&self, id: &OpId) -> Result<bool> {
-        match FjallStorage::read_resolvable(&self.tx, &self.store.records, id)? {
+        if self.held_head(id).is_some() {
+            return Ok(true);
+        }
+        match DatabaseStorage::read_resolvable(&self.tx, &self.store.records, id)? {
             Some(topic_id) => self.shown(&topic_id),
             None => Ok(false),
         }
@@ -2893,7 +3161,7 @@ impl SnapshotRead for FjallSnapshot<'_> {
         if !self.shown(topic_id)? {
             return Ok(Vec::new());
         }
-        let out = FjallStorage::read_actor_range(
+        let out = DatabaseStorage::read_actor_range(
             &self.tx,
             &self.store.records,
             (topic_id, actor_id),
@@ -2907,7 +3175,7 @@ impl SnapshotRead for FjallSnapshot<'_> {
         if !self.shown(topic_id)? {
             return Ok(BTreeSet::new());
         }
-        FjallStorage::read_topic_ids(&self.tx, &self.store.records, topic_id)
+        DatabaseStorage::read_topic_ids(&self.tx, &self.store.records, topic_id)
     }
     fn topic_ids_after(
         &self,
@@ -2926,40 +3194,37 @@ impl SnapshotRead for FjallSnapshot<'_> {
         };
         let end = Included([prefix.as_slice(), &[u8::MAX; OpId::LEN]].concat());
         let mut ids = Vec::new();
-        for item in fjall::Readable::range(&self.tx, &self.store.records, (start, end)).take(limit)
-        {
+        for item in Readable::range(&self.tx, &self.store.records, (start, end)).take(limit) {
             let (key, _) = item.into_inner()?;
-            ids.push(FjallStorage::id_from_key(key.as_ref(), prefix.len())?);
+            ids.push(DatabaseStorage::id_from_key(key.as_ref(), prefix.len())?);
         }
         Ok(ids)
     }
 }
 
-fn clear_satisfied_tx(
-    tx: &mut Transaction,
-    records: &fjall::OptimisticTxKeyspace,
-    ack: &PeerAck,
-) -> Result<usize> {
-    let prefix = FjallStorage::obligation_prefix(&ack.topic_id, &ack.peer_id);
-    let mut stored = Vec::new();
-    for item in fjall::Readable::prefix(tx, records, prefix) {
-        let (key, value) = item.into_inner()?;
-        stored.push((
-            key.to_vec(),
-            postcard::from_bytes::<SyncObligation>(value.as_ref())?,
-        ));
-    }
+/// The database `folder` holds, or a new one of the default kind.
+fn open_folder(folder: &Path) -> Result<Database> {
+    let kind = DatabaseKind::detect(folder)?.unwrap_or_default();
+    Ok(Database::open(kind, folder, OpenOptions::new())?)
+}
+
+fn clear_satisfied_tx(tx: &mut Transaction, records: &Keyspace, ack: &PeerAck) -> Result<usize> {
     let mut cleared = 0;
-    for (key, obligation) in stored {
+    for key in DatabaseStorage::obligation_keys(&ack.topic_id, &ack.peer_id) {
+        let Some(obligation) = DatabaseStorage::tx_get::<SyncObligation>(tx, records, &key)? else {
+            continue;
+        };
         let rest = settled_obligation(&obligation, ack, |id| {
-            Ok(
-                FjallStorage::tx_get::<MetaPrefix>(tx, records, FjallStorage::key_id(b"m", id))?
-                    .map(OpPosition::from),
-            )
+            Ok(DatabaseStorage::tx_get::<MetaPrefix>(
+                tx,
+                records,
+                DatabaseStorage::key_id(b"m", id),
+            )?
+            .map(OpPosition::from))
         })?;
         match rest {
             Some(rest) if rest == obligation => {}
-            Some(rest) => FjallStorage::tx_put(tx, records, key, &rest)?,
+            Some(rest) => DatabaseStorage::tx_put(tx, records, key, &rest)?,
             None => {
                 tx.remove(records, key)?;
                 cleared += 1;
@@ -2971,20 +3236,22 @@ fn clear_satisfied_tx(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "fjall")]
     fn replace_state(
-        storage: &crate::storage::fjall::store::FjallStorage,
+        storage: &crate::storage::database::store::DatabaseStorage,
         topic: &crate::TopicId,
         bytes: &[u8],
     ) {
-        let mut tx = storage.db.write_tx().unwrap();
+        let mut tx = storage.db.transaction().unwrap();
         tx.insert(
             &storage.records,
-            crate::storage::fjall::store::FjallStorage::key_id(b"ts", topic),
+            crate::storage::database::store::DatabaseStorage::key_id(b"ts", topic),
             bytes,
         );
-        tx.commit().unwrap().unwrap();
+        tx.commit().unwrap();
     }
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn malformed_identity_rejected() {
         use crate::Signer;
@@ -2993,7 +3260,7 @@ mod tests {
         use crate::tests::support::chain_source;
 
         let directory = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(directory.path()).unwrap();
+        let storage = DatabaseStorage::open(directory.path()).unwrap();
         let peer = crate::Ed25519Signer::from_bytes(&[197; 32]).peer_id();
         let (source, topic, ops) = chain_source(196, peer);
         let log = Oplog::with_storage(storage.clone());
@@ -3055,6 +3322,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn large_identity_admitted() {
         use crate::oplog::Oplog;
@@ -3063,7 +3331,7 @@ mod tests {
         use crate::{Event, Signer};
 
         let directory = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(directory.path()).unwrap();
+        let storage = DatabaseStorage::open(directory.path()).unwrap();
         let signer = crate::Ed25519Signer::from_bytes(&[198; 32]);
         let peer = crate::Ed25519Signer::from_bytes(&[199; 32]).peer_id();
         let topic = TopicId::hash(b"large bounded identity");
@@ -3111,7 +3379,7 @@ mod tests {
     #[test]
     fn dependency_corruption_refused() {
         use crate::storage::DependencyCursor;
-        use crate::storage::fjall::store::*;
+        use crate::storage::database::store::*;
         let meta = StoredMeta {
             id: OpId::hash(b"dependency slicing"),
             topic_id: TopicId::hash(b"topic"),
@@ -3166,7 +3434,7 @@ mod tests {
 
     #[test]
     fn root_matches_clock() {
-        use crate::storage::fjall::store::*;
+        use crate::storage::database::store::*;
         for count in [0_u32, 1, 31, 32, 33, 257] {
             let mut clock = ActorClock::new();
             for index in 0..count {
@@ -3199,7 +3467,7 @@ mod tests {
 
     #[test]
     fn header_matches_fields() {
-        use crate::storage::fjall::store::*;
+        use crate::storage::database::store::*;
         for count in [0, 1, 127, 128, 255, 256, 257, 65_537] {
             let meta = StoredMeta {
                 id: OpId::hash(b"header"),
@@ -3236,7 +3504,7 @@ mod tests {
             assert!(clock_tail(&tail[..tail.len() - 1]).is_err());
             assert_eq!(
                 decode_header(&bytes).unwrap(),
-                crate::storage::OpHeader {
+                OpHeader {
                     topic_id: meta.topic_id,
                     actor_id: meta.actor_id,
                     actor_seq: meta.actor_seq,
@@ -3251,16 +3519,17 @@ mod tests {
         }
     }
 
-    use crate::storage::fjall::store::*;
+    use crate::storage::database::store::*;
 
+    #[cfg(feature = "fjall")]
     #[test]
     fn scan_skips_collision() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = FjallStorage::open(dir.path()).unwrap();
+        let storage = DatabaseStorage::open(dir.path()).unwrap();
         let mut op_id = [0_u8; OpId::LEN];
         op_id[0] = b'b';
         storage
-            .put(FjallStorage::key_id(b"o", &OpId::from_bytes(op_id)), &())
+            .put(DatabaseStorage::key_id(b"o", &OpId::from_bytes(op_id)), &())
             .unwrap();
 
         let obligation = SyncObligation::repair(
@@ -3278,5 +3547,28 @@ mod tests {
         );
         assert_eq!(storage.reset_topic(&obligation.topic_id).unwrap(), 0);
         assert!(storage.all_sync_obligations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_read_reported() {
+        let mut storage = DatabaseStorage::from_database(Database::memory()).unwrap();
+        // A keyspace of another database fails every read, as a damaged file does.
+        let foreign = Database::memory().keyspace("records", records_options());
+        storage.records = foreign.unwrap();
+        let (peer, topic) = (PeerId::hash(b"peer"), TopicId::hash(b"topic"));
+        let owed = storage.has_sync_obligations(&peer, &topic);
+        assert!(matches!(owed, Err(Error::Database(_))), "{owed:?}");
+    }
+
+    #[test]
+    fn unapplied_write_continues() {
+        let db = Database::memory();
+        let storage = DatabaseStorage::from_database(db.clone()).unwrap();
+        let busy = commonstorage::Error::new(ErrorKind::Locked, "held by a backup");
+        db.fail_next(commonstorage::Failure::BeforeChange, busy);
+        let failed = storage.next_attempt_epoch();
+        assert!(matches!(failed, Err(Error::Database(_))), "{failed:?}");
+        assert!(!storage.storage_usage().unwrap().requires_reopen);
+        storage.next_attempt_epoch().unwrap();
     }
 }
