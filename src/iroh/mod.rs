@@ -555,7 +555,7 @@ impl<S: Storage> IrohNet<S> {
 
     /// Tells `sink` the topics that got ops which this net asked a peer for, also in its background
     /// syncs, so an application can apply them. What peers push arrives with the caller of
-    /// [`SharedNet::handle_messages`]. Set it before the net is shared.
+    /// `SharedNet::handle_messages`. Set it before the net is shared.
     pub fn with_received_sink(
         mut self,
         sink: tokio::sync::mpsc::UnboundedSender<BTreeSet<crate::TopicId>>,
