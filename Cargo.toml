@@ -84,3 +84,6 @@ required-features = ["iroh"]
 [[test]]
 name = "iroh_patchbay_sync"
 path = "tests/iroh_patchbay_sync/main.rs"
+
+[patch.crates-io]
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "fc7fa7a7f39ce6d2e14e03af7d028b3195f1c2b5" }
